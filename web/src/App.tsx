@@ -26,6 +26,7 @@ import { useKeyboardNavigation } from './hooks/useKeyboardNavigation';
 import { useDownloads, useFileActions, useVolumeActions } from './hooks/useActions';
 import { useUploads } from './hooks/useUploads';
 import { usePanelData } from './hooks/usePanelData';
+import { useDesktopDrop } from './hooks/useDesktopDrop';
 
 // 按页签懒加载：切换页签时再取对应 chunk（首屏只带壳与概览之外的公共部分）
 const OverviewView = lazy(() => import('./components/OverviewView').then((m) => ({ default: m.OverviewView })));
@@ -95,6 +96,15 @@ export default function App() {
     handleTextFileSave, handleClipboardUpload, handleToggleTransferPause, handleRetryTransfer,
     handleCancelTransfer, handleCancelQueueJob, handleClearCompletedTransfers,
   } = uploads;
+
+  // 整个窗口接收系统拖放的文件/文件夹：自动切到文件页并复用现有上传清单
+  useDesktopDrop({
+    onSources: (sources) => {
+      setActiveTab('files');
+      handleUploadSources(sources, activeVolumeId, currentFolderId);
+    },
+    notifyError: () => pushToast(t.files.dropReadFailed, 'error'),
+  });
 
   const summary = computeOverviewSummary(volumes, files);
   const viewSpring = useInterruptibleViewSpring(activeTab);
