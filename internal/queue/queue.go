@@ -438,10 +438,20 @@ func (q *Queue) ClearFinished(ctx context.Context) (int64, error) {
 //   - claim 与登记取消函数之间有一个极短窗口，落在这个窗口的请求记在 cancelReq 里，
 //     登记时立即生效，不会丢
 func (q *Queue) Cancel(ctx context.Context, id int64) error {
-	// 先看是否正在执行：能拿到取消函数就只打断它，状态由 run 收尾
+	// 先看是否正在执行：能拿到取消函数就只打断它，状态由 run 收尾。
+	// cancels 表可能残留「已结束但还没 disarm」的任务：Wait 首查看到 done 就返回，
+	// 此刻 finishState 还没走到 disarmCancel。以持久化的终态为准再确认一次，
+	// 避免把已结束任务当成「取消成功」返回 nil（macOS 上稳定复现）
 	q.cancelMu.Lock()
 	if fn, ok := q.cancels[id]; ok {
 		q.cancelMu.Unlock()
+		var state string
+		if err := q.db.QueryRowContext(ctx, `SELECT state FROM jobs WHERE id = ?`, id).Scan(&state); err == nil {
+			switch state {
+			case stateDone, stateFailed, stateCancelled:
+				return ErrJobFinished
+			}
+		}
 		fn()
 		return nil
 	}
