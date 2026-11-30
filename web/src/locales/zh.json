@@ -55,7 +55,11 @@
     "collapseSidebar": "收起侧边栏",
     "expandSidebar": "展开侧边栏",
     "totalUsed": "总占用",
-    "languageLabel": "切换语言"
+    "languageLabel": "切换语言",
+    "quitLabel": "关闭程序",
+    "quitTitle": "关闭程序？",
+    "quitDesc": "关闭后程序将退出，下次需要从菜单或快捷方式重新启动。",
+    "quitConfirm": "关闭程序"
   },
   "header": {
     "skipToContent": "跳到主要内容",

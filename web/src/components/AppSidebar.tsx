@@ -1,11 +1,13 @@
-import React from 'react';
+import React, { useState } from 'react';
 import { motion } from 'motion/react';
-import { Globe, HardDrive, PanelLeftClose, PanelLeftOpen } from 'lucide-react';
+import { Globe, HardDrive, LogOut, PanelLeftClose, PanelLeftOpen, Power } from 'lucide-react';
 import type { ConnectionStatus, Locale, NavTab } from '../types';
 import { computeOverviewSummary, formatBytes, volumeDisplayName } from '../utils/fsLogic';
 import { LOCALE_OPTIONS, Translations, formatNumber, formatPercent } from '../utils/i18n';
+import { quitApplication } from '../runtime';
 import { BrandEmblemSvg } from './VisualAssets';
 import { CustomScrollArea } from './CustomScrollbar';
+import { Modal } from './Modal';
 import { Button, cn, IOS_BOUNCE_SPRING, IOS_SOFT_SPRING, IOS_SPRING, Select } from './ui';
 import { connectionVisual, TONE_ICON, TONE_TEXT } from './connectionStatus';
 
@@ -72,6 +74,14 @@ export const AppSidebar: React.FC<AppSidebarProps> = ({
 }) => {
   const { Icon: ConnectionIcon, tone: connectionTone, spinning: connectionSpinning } =
     connectionVisual(connectionStatus);
+
+  // quitOpen 控制退出确认弹窗；确认后关弹窗再调 Wails Quit 终止进程。
+  const [quitOpen, setQuitOpen] = useState(false);
+  const confirmQuit = () => {
+    setQuitOpen(false);
+    void quitApplication();
+  };
+
   return (
   <motion.aside
     initial={false}
@@ -290,9 +300,22 @@ export const AppSidebar: React.FC<AppSidebarProps> = ({
               size="sm"
               onClick={() => setTheme(themeNext)}
               aria-label={themeLabel}
+              title={themeLabel}
               className="px-0 justify-center"
             >
               <ThemeIcon className={`w-3.5 h-3.5 ${themeIconClass}`} />
+            </Button>
+
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              onClick={() => setQuitOpen(true)}
+              aria-label={t.sidebar.quitLabel}
+              title={t.sidebar.quitLabel}
+              className="px-0 justify-center text-red-600 dark:text-red-400"
+            >
+              <LogOut className="w-3.5 h-3.5 shrink-0" />
             </Button>
           </div>
         ) : (
@@ -320,18 +343,60 @@ export const AppSidebar: React.FC<AppSidebarProps> = ({
             <Button
               type="button"
               variant="outline"
-              size="sm"
+              size="icon"
               onClick={() => setTheme(themeNext)}
               aria-label={themeLabel}
               title={themeLabel}
-              className="px-2.5 shrink-0"
+              className="shrink-0"
             >
               <ThemeIcon className={`w-3.5 h-3.5 ${themeIconClass}`} />
-              <span className="truncate max-w-[72px]">{themeLabel}</span>
+            </Button>
+
+            <Button
+              type="button"
+              variant="outline"
+              size="icon"
+              onClick={() => setQuitOpen(true)}
+              aria-label={t.sidebar.quitLabel}
+              title={t.sidebar.quitLabel}
+              className="shrink-0 text-red-600 dark:text-red-400"
+            >
+              <LogOut className="w-3.5 h-3.5" />
             </Button>
           </div>
         )}
       </div>
+
+      {quitOpen && (
+        <Modal
+          onClose={() => setQuitOpen(false)}
+          labelledBy="quit-confirm-title"
+          panelClassName="w-full max-w-md rounded-2xl surface-card shadow-2xl flex flex-col overflow-hidden"
+        >
+          <div className="p-5 sm:p-6 pb-3 shrink-0 border-b border-zinc-200/60 dark:border-zinc-800/60 flex items-start gap-3">
+            <div className="w-9 h-9 rounded-xl bg-red-500/10 text-red-600 dark:text-red-400 flex items-center justify-center shrink-0">
+              <Power className="w-4 h-4" />
+            </div>
+            <div>
+              <h3 id="quit-confirm-title" className="text-base font-semibold text-zinc-950 dark:text-white">
+                {t.sidebar.quitTitle}
+              </h3>
+              <p className="text-xs text-zinc-600 dark:text-zinc-400 leading-relaxed mt-1">
+                {t.sidebar.quitDesc}
+              </p>
+            </div>
+          </div>
+          <div className="p-4 sm:p-5 pt-3 shrink-0 border-t border-zinc-200/60 dark:border-zinc-800/60 flex items-center justify-end gap-2 bg-zinc-50/50 dark:bg-zinc-900/50">
+            <Button type="button" variant="outline" autoFocus onClick={() => setQuitOpen(false)}>
+              {t.files.cancel}
+            </Button>
+            <Button type="button" variant="destructive" onClick={confirmQuit}>
+              <Power className="w-3.5 h-3.5" />
+              {t.sidebar.quitConfirm}
+            </Button>
+          </div>
+        </Modal>
+      )}
     </CustomScrollArea>
   </motion.aside>
   );

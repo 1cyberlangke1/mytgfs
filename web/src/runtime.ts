@@ -10,6 +10,21 @@ export interface WailsRuntime {
   Call?: { ByName(name: string, ...args: unknown[]): Promise<unknown> };
   /** 原生事件订阅，供 push 通道使用 */
   Events?: { On(name: string, cb: () => void): () => void };
+  /** 应用生命周期：Quit 终止桌面进程（Wails runtime.Application.Quit） */
+  Application?: { Quit(): Promise<void> };
+}
+
+/**
+ * quitApplication 关闭桌面程序。
+ *
+ * 输入：无
+ * 输出：Promise；桌面端由 Wails Application.Quit 终止进程，网页/安卓无运行时则什么也不做
+ * 预期：只在用户确认退出后调用；无 Quit 能力时静默返回，不留报错
+ */
+export async function quitApplication(): Promise<void> {
+  const app = wailsRuntime()?.Application;
+  if (typeof app?.Quit !== 'function') return;
+  await app.Quit();
 }
 
 let handle: WailsRuntime | null = null;

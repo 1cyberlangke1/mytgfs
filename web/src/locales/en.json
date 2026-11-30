@@ -55,7 +55,11 @@
     "collapseSidebar": "Collapse sidebar",
     "expandSidebar": "Expand sidebar",
     "totalUsed": "Total Used",
-    "languageLabel": "Language"
+    "languageLabel": "Language",
+    "quitLabel": "Quit app",
+    "quitTitle": "Quit app?",
+    "quitDesc": "The app will exit. Reopen it later from the menu or shortcut.",
+    "quitConfirm": "Quit app"
   },
   "header": {
     "skipToContent": "Skip to main content",
