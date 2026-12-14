@@ -109,6 +109,8 @@ public class WailsBridge {
     private boolean proximityWanted = false;
     private boolean torchOn = false;
     private boolean pendingLocationRequest = false;
+    private String pendingNotificationJson = null;
+    private final java.util.Set<String> createdNotificationChannels = new java.util.HashSet<>();
 
     // Native methods - implemented in Go
     private static native void nativeInit(WailsBridge bridge);
@@ -774,6 +776,35 @@ public class WailsBridge {
     }
 
     /**
+     * Ensure a notification channel exists without recreating it on every tick.
+     * Always creates mytgfs_transfer_progress with IMPORTANCE_LOW and no sound/vibration.
+     */
+    private void ensureNotificationChannel(NotificationManager nm, String channelId) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O || nm == null || channelId == null) {
+            return;
+        }
+        if (createdNotificationChannels.contains(channelId)) {
+            return;
+        }
+        if (nm.getNotificationChannel(channelId) == null) {
+            boolean isProgress = NotificationHelper.CHANNEL_TRANSFER_PROGRESS.equals(channelId);
+            int importance = isProgress
+                    ? NotificationManager.IMPORTANCE_LOW
+                    : NotificationManager.IMPORTANCE_DEFAULT;
+            NotificationChannel ch = new NotificationChannel(
+                    channelId,
+                    NotificationHelper.resolveChannelName(channelId),
+                    importance);
+            if (isProgress) {
+                ch.setSound(null, null);
+                ch.enableVibration(false);
+            }
+            nm.createNotificationChannel(ch);
+        }
+        createdNotificationChannels.add(channelId);
+    }
+
+    /**
      * Update the ongoing transfer progress notification on a silent low-importance
      * channel (mytgfs_transfer_progress) with a fixed notification ID.
      * json: {"title":"...","body":"...","percent":0..100}
@@ -795,15 +826,7 @@ public class WailsBridge {
                 if (nm == null) {
                     return;
                 }
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                    NotificationChannel ch = new NotificationChannel(
-                            channelId,
-                            NotificationHelper.resolveChannelName(channelId),
-                            NotificationManager.IMPORTANCE_LOW);
-                    ch.setSound(null, null);
-                    ch.enableVibration(false);
-                    nm.createNotificationChannel(ch);
-                }
+                ensureNotificationChannel(nm, channelId);
                 Notification n = new NotificationCompat.Builder(activity, channelId)
                         .setSmallIcon(android.R.drawable.stat_sys_download)
                         .setContentTitle(title)
@@ -863,19 +886,15 @@ public class WailsBridge {
                 String title = opts.optString("title", "Notification");
                 String body = opts.optString("body", "");
                 String channelId = NotificationHelper.resolveChannelId("", opts.optString("channel", ""));
-                String channelName = NotificationHelper.resolveChannelName(channelId);
                 NotificationManager nm =
                         (NotificationManager) activity.getSystemService(Context.NOTIFICATION_SERVICE);
                 if (nm == null) {
                     return;
                 }
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                    NotificationChannel ch = new NotificationChannel(
-                            channelId, channelName, NotificationManager.IMPORTANCE_DEFAULT);
-                    nm.createNotificationChannel(ch);
-                }
+                ensureNotificationChannel(nm, channelId);
                 if (Build.VERSION.SDK_INT >= 33 && activity.checkSelfPermission(
                         "android.permission.POST_NOTIFICATIONS") != PackageManager.PERMISSION_GRANTED) {
+                    pendingNotificationJson = json;
                     activity.requestPermissions(
                             new String[]{"android.permission.POST_NOTIFICATIONS"},
                             NOTIFICATION_PERMISSION_REQUEST);
@@ -1055,6 +1074,26 @@ public class WailsBridge {
     }
 
     public void onRequestPermissionsResult(int requestCode, int[] grantResults) {
+        if (requestCode == NOTIFICATION_PERMISSION_REQUEST) {
+            boolean granted = grantResults != null && grantResults.length > 0
+                    && grantResults[0] == PackageManager.PERMISSION_GRANTED;
+            String pending = pendingNotificationJson;
+            pendingNotificationJson = null;
+            if (granted) {
+                if (pending != null) {
+                    postNotification(pending);
+                } else {
+                    emitEvent("common:notification_permission", "{\"granted\":true}");
+                }
+            } else {
+                if (pending != null) {
+                    emitEvent("common:notification", "{\"ok\":false,\"error\":\"notification permission denied\"}");
+                } else {
+                    emitEvent("common:notification_permission", "{\"granted\":false}");
+                }
+            }
+            return;
+        }
         if (requestCode == LOCATION_PERMISSION_REQUEST) {
             boolean shouldResume = pendingLocationRequest;
             pendingLocationRequest = false;

@@ -32,6 +32,7 @@ import android.webkit.WebViewClient;
 
 import androidx.annotation.Nullable;
 import androidx.appcompat.app.AppCompatActivity;
+import androidx.core.content.ContextCompat;
 import androidx.core.content.FileProvider;
 import androidx.webkit.WebViewAssetLoader;
 
@@ -776,16 +777,26 @@ public class MainActivity extends AppCompatActivity {
                 if (start > end) { start = 0; end = length - 1; }
                 long count = end - start + 1;
                 java.io.InputStream in = new java.io.FileInputStream(file);
-                long toSkip = start;
-                while (toSkip > 0) {
-                    long s = in.skip(toSkip);
-                    if (s <= 0) break;
-                    toSkip -= s;
+                try {
+                    long toSkip = start;
+                    while (toSkip > 0) {
+                        long s = in.skip(toSkip);
+                        if (s <= 0) break;
+                        toSkip -= s;
+                    }
+                } catch (Exception e) {
+                    try {
+                        in.close();
+                    } catch (Exception ignored) {
+                    }
+                    throw e;
                 }
                 headers.put("Content-Range", "bytes " + start + "-" + end + "/" + length);
                 headers.put("Content-Length", String.valueOf(count));
+                java.io.InputStream body = new SkippedPrefixInputStream(
+                        start, new LimitedInputStream(in, count));
                 return new WebResourceResponse(mime, null, 206, "Partial Content",
-                        headers, new LimitedInputStream(in, count));
+                        headers, body);
             }
             headers.put("Content-Length", String.valueOf(length));
             return new WebResourceResponse(mime, null, 200, "OK", headers,
@@ -999,9 +1010,8 @@ public class MainActivity extends AppCompatActivity {
 
     // ---- System events ---------------------------------------------------
     // Battery/power, screen lock and network connectivity are surfaced to JS as
-    // "system:*" events. The OS broadcasts used here (ACTION_BATTERY_CHANGED,
-    // SCREEN_OFF, USER_PRESENT, POWER_SAVE_MODE_CHANGED) are protected system
-    // broadcasts, so dynamic registration needs no RECEIVER_* export flag.
+    // "system:*" events. Registered via ContextCompat.registerReceiver with
+    // RECEIVER_NOT_EXPORTED to satisfy Android 14+ / targetSdk 35 requirements.
 
     private void registerSystemEventReceivers() {
         // Battery + charging state (sticky broadcast: the current value is
@@ -1011,18 +1021,21 @@ public class MainActivity extends AppCompatActivity {
                 emitBattery(intent);
             }
         };
-        registerReceiver(batteryReceiver, new IntentFilter(Intent.ACTION_BATTERY_CHANGED));
+        ContextCompat.registerReceiver(this, batteryReceiver,
+                new IntentFilter(Intent.ACTION_BATTERY_CHANGED),
+                ContextCompat.RECEIVER_NOT_EXPORTED);
 
-        // Low-power (battery saver) mode toggles → re-emit battery with the flag.
+        // Low-power (battery saver) mode toggles -> re-emit battery with the flag.
         powerSaveReceiver = new BroadcastReceiver() {
             @Override public void onReceive(Context context, Intent intent) {
                 emitBattery(registerSticky(Intent.ACTION_BATTERY_CHANGED));
             }
         };
-        registerReceiver(powerSaveReceiver,
-                new IntentFilter(PowerManager.ACTION_POWER_SAVE_MODE_CHANGED));
+        ContextCompat.registerReceiver(this, powerSaveReceiver,
+                new IntentFilter(PowerManager.ACTION_POWER_SAVE_MODE_CHANGED),
+                ContextCompat.RECEIVER_NOT_EXPORTED);
 
-        // Screen lock / unlock. SCREEN_OFF ≈ locked; USER_PRESENT = unlocked.
+        // Screen lock / unlock. SCREEN_OFF = locked; USER_PRESENT = unlocked.
         screenReceiver = new BroadcastReceiver() {
             @Override public void onReceive(Context context, Intent intent) {
                 String action = intent.getAction();
@@ -1036,7 +1049,8 @@ public class MainActivity extends AppCompatActivity {
         IntentFilter screenFilter = new IntentFilter();
         screenFilter.addAction(Intent.ACTION_SCREEN_OFF);
         screenFilter.addAction(Intent.ACTION_USER_PRESENT);
-        registerReceiver(screenReceiver, screenFilter);
+        ContextCompat.registerReceiver(this, screenReceiver, screenFilter,
+                ContextCompat.RECEIVER_NOT_EXPORTED);
 
         // Network connectivity / transport type / cellular signal strength.
         connectivityManager = (ConnectivityManager) getSystemService(Context.CONNECTIVITY_SERVICE);
@@ -1250,7 +1264,7 @@ public class MainActivity extends AppCompatActivity {
     @Override
     public void onTrimMemory(int level) {
         super.onTrimMemory(level);
-        if (level >= TRIM_MEMORY_UI_HIDDEN || level >= TRIM_MEMORY_RUNNING_LOW) {
+        if (level >= TRIM_MEMORY_RUNNING_LOW && level != TRIM_MEMORY_UI_HIDDEN) {
             if (webView != null) {
                 webView.clearCache(false);
             }

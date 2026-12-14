@@ -102,21 +102,23 @@ public class WailsJSBridge {
      */
     @JavascriptInterface
     public void log(String level, String message) {
-        switch (level.toLowerCase()) {
+        String safeLevel = level == null ? "" : level.toLowerCase(java.util.Locale.ROOT);
+        String safeMsg = message == null ? "" : message;
+        switch (safeLevel) {
             case "debug":
-                Log.d(TAG + "/JS", message);
+                Log.d(TAG + "/JS", safeMsg);
                 break;
             case "info":
-                Log.i(TAG + "/JS", message);
+                Log.i(TAG + "/JS", safeMsg);
                 break;
             case "warn":
-                Log.w(TAG + "/JS", message);
+                Log.w(TAG + "/JS", safeMsg);
                 break;
             case "error":
-                Log.e(TAG + "/JS", message);
+                Log.e(TAG + "/JS", safeMsg);
                 break;
             default:
-                Log.v(TAG + "/JS", message);
+                Log.v(TAG + "/JS", safeMsg);
                 break;
         }
     }
@@ -225,11 +227,11 @@ public class WailsJSBridge {
 
     public static final int FILE_IMPORT_REQUEST = 7003;
 
-    private String fileVol = "";
-    private String fileDir = "/";
+    private volatile String fileVol = "";
+    private volatile String fileDir = "/";
     private final AtomicBoolean fileBusy = new AtomicBoolean(false);
-    private int fileOk = 0;
-    private int fileFailed = 0;
+    private volatile int fileOk = 0;
+    private volatile int fileFailed = 0;
 
     /** 打开系统文件选择器（可多选）；完成后回调 window._mytgfsFileImport(ok, failed)。 */
     @JavascriptInterface
@@ -260,24 +262,32 @@ public class WailsJSBridge {
 
     /** 由 MainActivity 在 onActivityResult 转发（多选来自 ClipData）。 */
     public void onFilesPicked(final android.content.Intent data) {
+        if (data == null) {
+            finishFileImport();
+            return;
+        }
         executor.execute(() -> {
             java.util.List<android.net.Uri> uris = new java.util.ArrayList<>();
-            if (data != null) {
-                android.content.ClipData clip = data.getClipData();
-                if (clip != null) {
-                    for (int i = 0; i < clip.getItemCount(); i++) {
-                        android.net.Uri u = clip.getItemAt(i).getUri();
-                        if (u != null) uris.add(u);
-                    }
-                } else if (data.getData() != null) {
-                    uris.add(data.getData());
+            android.content.ClipData clip = data.getClipData();
+            if (clip != null) {
+                for (int i = 0; i < clip.getItemCount(); i++) {
+                    android.net.Uri u = clip.getItemAt(i).getUri();
+                    if (u != null) uris.add(u);
                 }
+            } else if (data.getData() != null) {
+                uris.add(data.getData());
             }
+            final String vol = fileVol;
+            final String dir = fileDir;
+            int ok = 0;
+            int failed = 0;
             for (android.net.Uri uri : uris) {
                 String name = displayName(uri);
-                if (adoptOne(fileVol, fileDir, uri, name)) fileOk++;
-                else fileFailed++;
+                if (adoptOne(vol, dir, uri, name)) ok++;
+                else failed++;
             }
+            fileOk = ok;
+            fileFailed = failed;
             finishFileImport();
         });
     }
@@ -299,9 +309,11 @@ public class WailsJSBridge {
     }
 
     private void finishFileImport() {
+        final int ok = fileOk;
+        final int failed = fileFailed;
         fileBusy.set(false);
         final String js = "window._mytgfsFileImport && window._mytgfsFileImport("
-                + fileOk + "," + fileFailed + ");";
+                + ok + "," + failed + ");";
         webView.post(() -> webView.evaluateJavascript(js, null));
     }
 
@@ -313,11 +325,12 @@ public class WailsJSBridge {
 
     public static final int FOLDER_IMPORT_REQUEST = 7004;
 
-    private String folderVol = "";
-    private String folderDir = "/";
+    private volatile String folderVol = "";
+    private volatile String folderDir = "/";
     private final AtomicBoolean folderBusy = new AtomicBoolean(false);
     /** 失败项的相对路径，按出现顺序记录，结束时整份回传前端。 */
-    private final java.util.List<String> folderFailedNames = new java.util.ArrayList<>();
+    private final java.util.List<String> folderFailedNames =
+            java.util.Collections.synchronizedList(new java.util.ArrayList<>());
 
     /** 打开系统目录选择器；完成后通过 window._mytgfsFolderImport(ok, failed) 回调。 */
     @JavascriptInterface
@@ -516,11 +529,12 @@ public class WailsJSBridge {
     }
 
     /**
-     * makeThumb 用系统解码器抽一帧，压成小 JPEG 交给 Go 当文档缩略图。
+     * makeThumb 用系统解码器生成图片或视频的小 JPEG，交给 Go 当文档缩略图。
      *
      * 输入：doc 用户选中的内容 Uri
-     * 输出：cache 里的 JPEG 绝对路径；非视频或解码失败返回 null
-     * 预期：按 32KB 预算与最坏 bpp 算出缩放比例，质量 55%，只编码一次
+     * 输出：cache 里的 JPEG 绝对路径；非图片/视频或解码失败返回 null
+     * 预期：图片走 MediaThumbHelper 两段流式降采样（含 EXIF 纠正与 64 KiB 上限）；
+     *       视频按 32KB 预算与最坏 bpp 算出缩放比例，质量 55%，只编码一次
      */
     private String makeThumb(android.net.Uri doc) {
         android.content.ContentResolver cr = webView.getContext().getContentResolver();
@@ -529,7 +543,28 @@ public class WailsJSBridge {
             mime = cr.getType(doc);
         } catch (Throwable ignored) {
         }
-        if (mime == null || !mime.startsWith("video/")) return null;
+        if (mime == null) return null;
+        if (mime.startsWith("image/")) {
+            File out = null;
+            try {
+                byte[] best = MediaThumbHelper.generateImageThumb(
+                        cr, doc, MediaThumbHelper.DEFAULT_MAX_SIDE, MediaThumbHelper.MAX_THUMB_BYTES);
+                if (best == null || best.length == 0) return null;
+                out = File.createTempFile("mytgfs-thumb-", ".jpg", webView.getContext().getCacheDir());
+                try (FileOutputStream fos = new FileOutputStream(out)) {
+                    fos.write(best);
+                }
+                return out.getAbsolutePath();
+            } catch (Throwable t) {
+                Log.w(TAG, "image thumb extract failed", t);
+                if (out != null) {
+                    //noinspection ResultOfMethodCallIgnored
+                    out.delete();
+                }
+                return null;
+            }
+        }
+        if (!mime.startsWith("video/")) return null;
         MediaMetadataRetriever r = new MediaMetadataRetriever();
         try {
             r.setDataSource(webView.getContext(), doc);
@@ -600,16 +635,22 @@ public class WailsJSBridge {
      *       数组用同样的 json 转义，避免文件名里的引号破坏脚本
      */
     private void finishFolderImport(int ok) {
-        folderBusy.set(false);
-        Log.i(TAG, "folder import done ok=" + ok + " failed=" + folderFailedNames.size());
-        StringBuilder list = new StringBuilder("[");
-        for (int i = 0; i < folderFailedNames.size(); i++) {
-            if (i > 0) list.append(',');
-            list.append(json(folderFailedNames.get(i)));
+        final int failedCount;
+        final String listJson;
+        synchronized (folderFailedNames) {
+            failedCount = folderFailedNames.size();
+            StringBuilder list = new StringBuilder("[");
+            for (int i = 0; i < failedCount; i++) {
+                if (i > 0) list.append(',');
+                list.append(json(folderFailedNames.get(i)));
+            }
+            list.append(']');
+            listJson = list.toString();
         }
-        list.append(']');
+        folderBusy.set(false);
+        Log.i(TAG, "folder import done ok=" + ok + " failed=" + failedCount);
         final String js = "window._mytgfsFolderImport && window._mytgfsFolderImport("
-                + ok + "," + folderFailedNames.size() + "," + list + ");";
+                + ok + "," + failedCount + "," + listJson + ");";
         webView.post(() -> webView.evaluateJavascript(js, null));
     }
 
@@ -617,7 +658,7 @@ public class WailsJSBridge {
 
     public static final int COVER_PICK_REQUEST = 7005;
 
-    private String coverVol = "";
+    private volatile String coverVol = "";
     private final AtomicBoolean coverBusy = new AtomicBoolean(false);
 
     /** 打开系统图片选择器，选完直接把 fd 交给 Go 读。 */

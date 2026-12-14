@@ -12,7 +12,7 @@ public final class CacheHeaderHelper {
 
     /**
      * Return true when the request targets a static asset under /assets/ (or assets/)
-     * or a versioned /api/vthumb or /api/cover endpoint carrying a non-empty v= query param.
+     * or a versioned /api/thumb, /api/vthumb, or /api/cover endpoint carrying a non-empty v= query param.
      */
     public static boolean shouldCacheImmutable(String path, String query) {
         if (path == null || path.isEmpty()) {
@@ -21,7 +21,7 @@ public final class CacheHeaderHelper {
         if (path.startsWith("/assets/") || path.startsWith("assets/")) {
             return true;
         }
-        if (!"/api/vthumb".equals(path) && !"/api/cover".equals(path)) {
+        if (!"/api/thumb".equals(path) && !"/api/vthumb".equals(path) && !"/api/cover".equals(path)) {
             return false;
         }
         if (query == null || query.isEmpty()) {
