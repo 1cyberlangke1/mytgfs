@@ -113,6 +113,6 @@ func newDownloader() *downloader.Downloader {
 		WithScheduler(downloader.NewScheduler(downloader.SchedulerOptions{
 			Min:   1,
 			Start: 4,
-			Max:   16,
+			Max:   32,
 		}))
 }

@@ -20,6 +20,8 @@ import (
 	"sync"
 	"sync/atomic"
 
+	"golang.org/x/sync/singleflight"
+
 	"mytgfs/internal/dirent"
 	"mytgfs/internal/i18n"
 	"mytgfs/internal/index"
@@ -60,9 +62,12 @@ type FileSystem struct {
 	tmpDir string
 	// tmpOnce 保证每个进程只扫一次旧临时文件
 	tmpOnce sync.Once
-	// tr 记录正在下载的文件进度；键是卷内路径
-	trMu sync.Mutex
-	tr   map[string]*Transfer
+	// tr 记录正在下载的文件进度；键是卷内路径，trRefs 记录并发读句柄引用计数
+	trMu   sync.Mutex
+	tr     map[string]*Transfer
+	trRefs map[string]int
+	// blockSF 对同块并发读去重，缓存未命中时同一块只向 Telegram 拉取一次
+	blockSF singleflight.Group
 	// events 是写操作完成后通知前端的通道；构造时必填，忘接就编译不过
 	events push.Events
 	// upProg 是命令行等单次调用方的上传进度回调；面板走队列推送

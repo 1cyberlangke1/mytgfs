@@ -11,6 +11,7 @@ import (
 
 	"mytgfs/internal/channel"
 	"mytgfs/internal/i18n"
+	"mytgfs/internal/telegramstore"
 )
 
 // ChannelDiffAPI 是频道增量同步所需的最小 RPC 子集。
@@ -79,18 +80,21 @@ func (d *TelegramChannelDiffer) ChannelDifference(ctx context.Context, pts, limi
 	case *tg.UpdatesChannelDifferenceEmpty:
 		return Difference{Pts: v.Pts, Final: true}, nil
 	case *tg.UpdatesChannelDifference:
+		changed, nodes := diffNodesOf(v.NewMessages, editedMessages(v.OtherUpdates))
 		return Difference{
 			Pts:     v.Pts,
 			Final:   v.Final,
-			Changed: idsOf(v.NewMessages, editedMessages(v.OtherUpdates)),
+			Changed: changed,
 			Deleted: deletedIDs(v.OtherUpdates),
+			Nodes:   nodes,
 		}, nil
 	case *tg.UpdatesChannelDifferenceTooLong:
 		newPts := 0
 		if dlg, ok := v.Dialog.(*tg.Dialog); ok {
 			newPts = dlg.Pts
 		}
-		return Difference{Pts: newPts, Final: true, TooLong: true, Changed: idsOf(v.Messages, nil)}, nil
+		changed, nodes := diffNodesOf(v.Messages, nil)
+		return Difference{Pts: newPts, Final: true, TooLong: true, Changed: changed, Nodes: nodes}, nil
 	}
 	return Difference{}, fmt.Errorf(i18n.T("err.unknown_diff_type"), res)
 }
@@ -121,14 +125,11 @@ func (d *TelegramChannelDiffer) channelOf(ctx context.Context) (*tg.Channel, err
 	return nil, ChannelUnavailableError{ChannelID: d.ChannelID}
 }
 
-// idsOf 合并两批消息里的消息号。
-//
-// 输入：主消息列表、编辑事件消息列表
-// 输出：去重后的消息号（保序，主列表在前）
-// 预期：非普通消息（服务消息、空消息）被跳过
-func idsOf(primary, edited []tg.MessageClass) []int {
-	seen := map[int]bool{}
-	out := make([]int, 0, len(primary)+len(edited))
+// diffNodesOf 合并两批消息并直接解析节点内容，避免后续再按消息号逐条回查。
+func diffNodesOf(primary, edited []tg.MessageClass) ([]int, map[int]telegramstore.NodeInfo) {
+	seen := make(map[int]bool, len(primary)+len(edited))
+	ids := make([]int, 0, len(primary)+len(edited))
+	nodes := make(map[int]telegramstore.NodeInfo, len(primary)+len(edited))
 	for _, list := range [][]tg.MessageClass{primary, edited} {
 		for _, mc := range list {
 			msg, ok := mc.(*tg.Message)
@@ -136,10 +137,13 @@ func idsOf(primary, edited []tg.MessageClass) []int {
 				continue
 			}
 			seen[msg.ID] = true
-			out = append(out, msg.ID)
+			if info, ok := telegramstore.NodeOf(msg, msg.Message); ok {
+				ids = append(ids, msg.ID)
+				nodes[msg.ID] = info
+			}
 		}
 	}
-	return out
+	return ids, nodes
 }
 
 // deletedIDs 收集差异里的删除事件。

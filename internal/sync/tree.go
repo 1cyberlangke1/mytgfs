@@ -181,17 +181,16 @@ func Rebuild(ctx context.Context, idx *index.Index, nodes []telegramstore.NodeIn
 	if err != nil {
 		return 0, err
 	}
-	if err := idx.ClearNodes(ctx); err != nil {
-		return 0, err
-	}
+	all := make([]index.Node, 0, len(layout))
 	files := 0
 	for _, n := range layout {
-		if err := idx.PutNode(ctx, n); err != nil {
-			return files, err
-		}
+		all = append(all, n)
 		if !n.IsDir {
 			files++
 		}
+	}
+	if err := idx.ReplaceAllNodes(ctx, all); err != nil {
+		return 0, err
 	}
 	return files, nil
 }
@@ -214,6 +213,10 @@ func RefreshNode(ctx context.Context, idx *index.Index, st NodeSource, id int) (
 		return "", false, err
 	}
 	info, exists := metas[id]
+	return refreshNode(ctx, idx, st, id, local, known, info, exists, metas)
+}
+
+func refreshNode(ctx context.Context, idx *index.Index, st NodeSource, id int, local index.Node, known bool, info telegramstore.NodeInfo, exists bool, pre map[int]telegramstore.NodeInfo) (string, bool, error) {
 	if !exists {
 		if !known {
 			return "", false, nil
@@ -233,7 +236,7 @@ func RefreshNode(ctx context.Context, idx *index.Index, st NodeSource, id int) (
 		}
 		return local.Path, false, nil
 	}
-	pid, pok, err := ensureParent(ctx, idx, st, info.Parent)
+	pid, pok, err := ensureParent(ctx, idx, st, info.Parent, pre)
 	if err != nil {
 		return "", false, err
 	}
@@ -253,7 +256,7 @@ func RefreshNode(ctx context.Context, idx *index.Index, st NodeSource, id int) (
 			ID: info.MessageID, ParentID: pid, Name: info.Name, IsDir: info.IsDir,
 			Path: p, DocumentID: info.DocumentID, AccessHash: info.AccessHash,
 			FileReference: info.FileReference, Size: info.Size, Mtime: info.Mtime,
-			Sha256: info.Sha,
+			Sha256: info.Sha, Thumb: info.Thumb,
 		})
 	}
 	if local.ParentID != pid || local.Name != info.Name {
@@ -271,6 +274,7 @@ func RefreshNode(ctx context.Context, idx *index.Index, st NodeSource, id int) (
 	local.Size = info.Size
 	local.Mtime = info.Mtime
 	local.Sha256 = info.Sha
+	local.Thumb = info.Thumb
 	return local.Path, true, idx.PutNode(ctx, local)
 }
 
@@ -280,22 +284,27 @@ func RefreshNode(ctx context.Context, idx *index.Index, st NodeSource, id int) (
 // 输出：变更路径、移除路径、是否识别、error
 // 预期：不是本程序节点消息时 handled=false，调用方忽略即可
 func ApplyChange(ctx context.Context, idx *index.Index, st NodeSource, id int) (changed, removed []string, handled bool, err error) {
-	_, known, cerr := idx.NodeByID(ctx, id)
-	if cerr != nil {
-		return nil, nil, false, cerr
-	}
 	metas, ferr := st.FetchNodes(ctx, []int{id})
 	if ferr != nil {
 		return nil, nil, false, ferr
 	}
-	if _, exists := metas[id]; !exists && !known {
+	return applyNodeChange(ctx, idx, st, id, metas)
+}
+
+func applyNodeChange(ctx context.Context, idx *index.Index, st NodeSource, id int, metas map[int]telegramstore.NodeInfo) (changed, removed []string, handled bool, err error) {
+	local, known, cerr := idx.NodeByID(ctx, id)
+	if cerr != nil {
+		return nil, nil, false, cerr
+	}
+	info, exists := metas[id]
+	if !exists && !known {
 		return nil, nil, false, nil
 	}
-	p, exists, perr := RefreshNode(ctx, idx, st, id)
+	p, stillExists, perr := refreshNode(ctx, idx, st, id, local, known, info, exists, metas)
 	if perr != nil {
 		return nil, nil, false, perr
 	}
-	if !exists {
+	if !stillExists {
 		if p == "" {
 			// 本地本来就没有：无需报告移除路径
 			return nil, nil, true, nil
@@ -327,7 +336,7 @@ func DeleteRemote(ctx context.Context, idx *index.Index, id int) (removed []stri
 // 输出：本地可用的父消息号（父链缺失时为 0）；ok=false 表示父链上有删除标记；error
 // 预期：沿父链上溯最多 maxParentHops 层，成环即停在缺失处挂根；
 // 遇到删除标记时不插入任何节点，调用方应放弃入库
-func ensureParent(ctx context.Context, idx *index.Index, st NodeSource, parentID int) (int, bool, error) {
+func ensureParent(ctx context.Context, idx *index.Index, st NodeSource, parentID int, pre map[int]telegramstore.NodeInfo) (int, bool, error) {
 	if parentID <= 0 {
 		return 0, true, nil
 	}
@@ -351,11 +360,14 @@ func ensureParent(ctx context.Context, idx *index.Index, st NodeSource, parentID
 		} else if ok {
 			break
 		}
-		metas, err := st.FetchNodes(ctx, []int{cur})
-		if err != nil {
-			return 0, false, err
+		info, ok := pre[cur]
+		if !ok {
+			metas, err := st.FetchNodes(ctx, []int{cur})
+			if err != nil {
+				return 0, false, err
+			}
+			info, ok = metas[cur]
 		}
-		info, ok := metas[cur]
 		if !ok {
 			break
 		}
@@ -383,7 +395,7 @@ func ensureParent(ctx context.Context, idx *index.Index, st NodeSource, parentID
 			ID: info.MessageID, ParentID: pid, Name: info.Name, IsDir: info.IsDir,
 			DocumentID: info.DocumentID, AccessHash: info.AccessHash,
 			FileReference: info.FileReference, Size: info.Size, Mtime: info.Mtime,
-			Sha256: info.Sha,
+			Sha256: info.Sha, Thumb: info.Thumb,
 		}); err != nil {
 			return 0, false, err
 		}

@@ -317,16 +317,15 @@ func TestSaveResumeConcurrentMonotonic(t *testing.T) {
 	start := make(chan struct{})
 	var wg sync.WaitGroup
 	for size := range n {
-		wg.Add(1)
-		go func(size int) {
-			defer wg.Done()
+		sz := n - 1 - size
+		wg.Go(func() {
 			<-start
-			done := make(map[int]bool, size+1)
-			for i := range size + 1 {
+			done := make(map[int]bool, sz+1)
+			for i := range sz + 1 {
 				done[i] = true
 			}
 			s.saveResume("k", resume, done)
-		}(n - 1 - size)
+		})
 	}
 	close(start)
 	wg.Wait()

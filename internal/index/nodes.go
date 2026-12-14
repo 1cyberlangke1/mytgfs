@@ -470,6 +470,40 @@ func (i *Index) ClearNodes(ctx context.Context) error {
 	return err
 }
 
+// ReplaceAllNodes 在单个事务内清空节点表并批量写入全部节点。
+//
+// 输入：ctx；nodes 全量节点（Path 已预先计算完毕）
+// 输出：error（失败时事务回滚，保留原有索引）
+func (i *Index) ReplaceAllNodes(ctx context.Context, nodes []Node) error {
+	return i.tx(ctx, func(tx *sql.Tx) error {
+		if _, err := tx.ExecContext(ctx, `DELETE FROM nodes`); err != nil {
+			return err
+		}
+		if len(nodes) == 0 {
+			return nil
+		}
+		stmt, err := tx.PrepareContext(ctx, `
+INSERT INTO nodes(id, parent_id, name, is_dir, path, document_id, access_hash, file_reference, size, mtime, sha256, thumb)
+VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+		if err != nil {
+			return err
+		}
+		defer stmt.Close()
+		for _, n := range nodes {
+			isDir := 0
+			if n.IsDir {
+				isDir = 1
+			}
+			if _, err := stmt.ExecContext(ctx,
+				n.ID, n.ParentID, n.Name, isDir, n.Path, n.DocumentID, n.AccessHash,
+				n.FileReference, n.Size, n.Mtime, n.Sha256, n.Thumb); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+}
+
 // tx 在一个事务里执行 fn。
 func (i *Index) tx(ctx context.Context, fn func(*sql.Tx) error) error {
 	t, err := i.db.BeginTx(ctx, nil)

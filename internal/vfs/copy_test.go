@@ -73,7 +73,7 @@ func TestCopyIdempotent(t *testing.T) {
 	putFile(t, srcFS, "/a.txt", "hello")
 	wireCopySource(dstFS, "src", srcFS, srcStore)
 
-	for i := 0; i < 2; i++ {
+	for i := range 2 {
 		if err := dstFS.Copy(ctx, "src", "/a.txt", "/b.txt", false); err != nil {
 			t.Fatalf("第 %d 次 Copy: %v", i+1, err)
 		}

@@ -10,6 +10,7 @@ import (
 	"context"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"hash"
 	"io"
 	"io/fs"
@@ -47,6 +48,8 @@ type file struct {
 	// stream 表示这次读取来自媒体播放：进度照记，但类型标成 stream，
 	// 前端操作队列据此过滤，不再显示成「下载」
 	stream bool
+	// tracked 表示该读句柄已在 d.trRefs 中登记过一次引用
+	tracked bool
 }
 
 // MarkStream 把本次读取标记为媒体播放。
@@ -71,7 +74,7 @@ func (f *file) transferKind() string {
 // 预期：只用于写入中途出错的分支；正常结束走 Close。
 // 调用后 Close 变成空操作，避免把半份内容传上去。
 func (f *file) Abort() error {
-	f.d.untrack(f.name)
+	f.untrack()
 	if f.write && f.tmp != nil {
 		name := f.tmp.Name()
 		_ = f.tmp.Close()
@@ -230,7 +233,7 @@ func (f *file) markGone(ctx context.Context, id int) {
 //   - 入队后等待执行结果；进程被杀或断网时任务仍在库中，下次启动继续
 func (f *file) Close() error {
 	d := f.d
-	d.untrack(f.name)
+	f.untrack()
 	if !f.write || f.tmp == nil {
 		return nil
 	}
@@ -293,7 +296,7 @@ func (f *file) Read(p []byte) (int, error) {
 		return 0, io.EOF
 	}
 	if f.off >= f.node.Size {
-		f.d.untrack(f.name)
+		f.untrack()
 		return 0, io.EOF
 	}
 	if f.buf == nil || f.off < f.base || f.off >= f.base+int64(len(f.buf)) {
@@ -343,12 +346,22 @@ func (f *file) blockAt(off int64) ([]byte, int64, error) {
 	if data, ok := f.d.readCache().Get(key); ok && off < base+int64(len(data)) {
 		return data, base, nil
 	}
-	data, err := f.readRange(base, int(want))
+	sfKey := fmt.Sprintf("%d:%d:%d:%d", key.scope, key.id, key.index, key.length)
+	v, err, _ := f.d.blockSF.Do(sfKey, func() (any, error) {
+		if data, ok := f.d.readCache().Get(key); ok && off < base+int64(len(data)) {
+			return data, nil
+		}
+		data, err := f.readRange(base, int(want))
+		if err != nil {
+			return nil, err
+		}
+		f.d.readCache().Put(key, data)
+		return data, nil
+	})
 	if err != nil {
 		return nil, 0, err
 	}
-	f.d.readCache().Put(key, data)
-	return data, base, nil
+	return v.([]byte), base, nil
 }
 
 // readRange 读取一块远端数据；file_reference 过期时刷新元数据并重试一次。
@@ -362,7 +375,7 @@ func (f *file) readRange(ofst int64, length int) ([]byte, error) {
 	if ctx == nil {
 		ctx = f.d.ctx
 	}
-	prog := func(done int64) { f.d.track(f.name, done, f.node.Size, f.transferKind()) }
+	prog := func(done int64) { f.trackProgress(done) }
 	data, err := f.d.store.ReadRange(ctx, partOf(*f.node), ofst, length, prog)
 	if err == nil {
 		return data, nil

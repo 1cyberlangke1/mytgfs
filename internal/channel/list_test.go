@@ -183,7 +183,7 @@ func (p *pagedListAPI) UploadSaveFilePart(context.Context, *tg.UploadSaveFilePar
 func TestListPaginatesDialogs(t *testing.T) {
 	var page0 []tg.ChatClass
 	var msgs0 []tg.MessageClass
-	for i := 0; i < dialogPageSize; i++ {
+	for i := range dialogPageSize {
 		page0 = append(page0, mkChannel(int64(i+1), true, false))
 		msgs0 = append(msgs0, &tg.Message{ID: 1000 + i})
 	}

@@ -70,15 +70,15 @@ func (h *TelegramHistory) AllNodes(ctx context.Context) ([]telegramstore.NodeInf
 				}
 			}
 		}
-		last, ok := page[len(page)-1].(*tg.Message)
-		if !ok || last.ID <= 0 {
+		lastID := lastPageID(page)
+		if lastID <= 0 {
 			return out, nil
 		}
-		if offset != 0 && last.ID >= offset {
+		if offset != 0 && lastID >= offset {
 			// 游标没有前进：数据异常，直接停
 			return out, nil
 		}
-		offset = last.ID
+		offset = lastID
 	}
 	return nil, fmt.Errorf(i18n.T("err.history_too_long"), maxHistoryPages)
 }
@@ -110,4 +110,21 @@ func historyMessages(res tg.MessagesMessagesClass) []tg.MessageClass {
 		return m.Messages
 	}
 	return nil
+}
+
+// lastPageID 从分页末尾向前查找最后一条带正 ID 的消息（兼容普通消息与服务消息）。
+func lastPageID(page []tg.MessageClass) int {
+	for i := len(page) - 1; i >= 0; i-- {
+		switch m := page[i].(type) {
+		case *tg.Message:
+			if m.ID > 0 {
+				return m.ID
+			}
+		case *tg.MessageService:
+			if m.ID > 0 {
+				return m.ID
+			}
+		}
+	}
+	return 0
 }

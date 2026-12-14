@@ -160,3 +160,67 @@ func TestClearFinishedRemovesCancelled(t *testing.T) {
 	}
 	close(block)
 }
+
+// TestShutdownDoesNotTriggerUserCancel 进程停机取消队列时，IsCancelled 为 false 且任务保持 running。
+func TestShutdownDoesNotTriggerUserCancel(t *testing.T) {
+	q := newTestQueue(t, 1)
+	started := make(chan struct{})
+	var sawUserCancel bool
+	q.SetHandler(func(ctx context.Context, j Job) error {
+		close(started)
+		<-ctx.Done()
+		sawUserCancel = IsCancelled(ctx)
+		return ctx.Err()
+	})
+	id, err := q.Enqueue(t.Context(), Job{Volume: "v1", Kind: KindUpload, Name: "shutdown.bin"})
+	if err != nil {
+		t.Fatalf("enqueue: %v", err)
+	}
+	<-started
+	q.Close()
+	if sawUserCancel {
+		t.Fatal("shutdown cancel must not report IsCancelled(ctx) == true")
+	}
+	var state string
+	if err := q.db.QueryRow(`SELECT state FROM jobs WHERE id = ?`, id).Scan(&state); err != nil {
+		t.Fatalf("query state: %v", err)
+	}
+	if state != StateRunning {
+		t.Fatalf("state = %q, want running for restart recovery", state)
+	}
+}
+
+// TestClaimNoCrossVolumeStarvation 卷 A 占满 uploadLane 且堆积超过 64 条任务时，卷 B 新任务仍可被及时认领。
+func TestClaimNoCrossVolumeStarvation(t *testing.T) {
+	q, _ := openPlanQueue(t, 0)
+	ctx := t.Context()
+	// 卷 A 已有 uploadLane 条 running 上传任务
+	for i := range uploadLane {
+		if _, err := q.db.ExecContext(ctx, `
+INSERT INTO jobs(volume, kind, name, payload, state, attempt, err, created_at, updated_at)
+VALUES('vol-a', 'upload', ?, '', ?, 1, '', 1, 1)`, "r"+string(rune('0'+i)), stateRunning); err != nil {
+			t.Fatalf("seed running: %v", err)
+		}
+	}
+	// 卷 A 再排队 80 条 (> 64) 上传任务
+	for i := range 80 {
+		if _, err := q.Enqueue(ctx, Job{Volume: "vol-a", Kind: KindUpload, Name: "q", Payload: string(rune(i))}); err != nil {
+			t.Fatalf("enqueue vol-a: %v", err)
+		}
+	}
+	// 卷 B 入队 1 条新任务
+	wantID, err := q.Enqueue(ctx, Job{Volume: "vol-b", Kind: KindUpload, Name: "b.bin"})
+	if err != nil {
+		t.Fatalf("enqueue vol-b: %v", err)
+	}
+	got, ok, err := q.claim(ctx)
+	if err != nil {
+		t.Fatalf("claim: %v", err)
+	}
+	if !ok {
+		t.Fatal("expected vol-b job to be claimed, got none")
+	}
+	if got.ID != wantID || got.Volume != "vol-b" {
+		t.Fatalf("claimed = %+v, want id=%d volume=vol-b", got, wantID)
+	}
+}

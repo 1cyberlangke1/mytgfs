@@ -120,7 +120,7 @@ func TestBlockCacheSharedAcrossHandles(t *testing.T) {
 	st.readData = []byte(strings.Repeat("x", 16))
 	fsys.SetChunk(16)
 
-	for i := 0; i < 2; i++ {
+	for i := range 2 {
 		f, err := fsys.OpenFile(t.Context(), "/shared.bin", os.O_RDONLY, 0)
 		if err != nil {
 			t.Fatalf("第 %d 次打开: %v", i+1, err)

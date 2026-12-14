@@ -250,3 +250,31 @@ func TestDeleteNodeIdempotent(t *testing.T) {
 		t.Fatalf("DeleteNode(999): %v", err)
 	}
 }
+
+// TestReplaceAllNodesAtomicRollback 验证 ReplaceAllNodes 在事务中途失败时回滚，不留半截索引。
+func TestReplaceAllNodesAtomicRollback(t *testing.T) {
+	ctx := t.Context()
+	idx, err := OpenMemory()
+	if err != nil {
+		t.Fatalf("OpenMemory: %v", err)
+	}
+	defer func() { _ = idx.Close() }()
+
+	if err := idx.PutNode(ctx, Node{ID: 1, ParentID: 0, Name: "keep.txt", Path: "/keep.txt"}); err != nil {
+		t.Fatalf("PutNode: %v", err)
+	}
+	// 构造违反 (parent_id, name) 唯一约束的批量节点，触发事务中途失败
+	bad := []Node{
+		{ID: 10, ParentID: 0, Name: "dup.txt", Path: "/dup.txt"},
+		{ID: 11, ParentID: 0, Name: "dup.txt", Path: "/dup.txt"},
+	}
+	if err := idx.ReplaceAllNodes(ctx, bad); err == nil {
+		t.Fatal("expected constraint error from ReplaceAllNodes")
+	}
+	if _, ok, _ := idx.NodeByID(ctx, 1); !ok {
+		t.Fatal("existing node should remain intact after rollback")
+	}
+	if _, ok, _ := idx.NodeByID(ctx, 10); ok {
+		t.Fatal("rolled-back node 10 should not exist")
+	}
+}

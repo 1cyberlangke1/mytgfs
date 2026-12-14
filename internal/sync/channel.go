@@ -15,6 +15,7 @@ import (
 
 	"mytgfs/internal/i18n"
 	"mytgfs/internal/index"
+	"mytgfs/internal/telegramstore"
 )
 
 // MetaChannelPts 是索引里保存频道 pts 游标的键名。
@@ -31,11 +32,12 @@ const maxDiffRounds = 200
 
 // Difference 是一次频道差异的结果。
 type Difference struct {
-	Pts     int   // 下一轮应使用的 pts
-	Final   bool  // true 表示已追平，可停止
-	TooLong bool  // true 表示差异过大（历史可能有缺口，需上层全量重建）
-	Changed []int // 新增或被编辑的消息 ID
-	Deleted []int // 被删除的消息 ID
+	Pts     int                            // 下一轮应使用的 pts
+	Final   bool                           // true 表示已追平，可停止
+	TooLong bool                           // true 表示差异过大（历史可能有缺口，需上层全量重建）
+	Changed []int                          // 新增或被编辑的消息 ID
+	Deleted []int                          // 被删除的消息 ID
+	Nodes   map[int]telegramstore.NodeInfo // 已随差异解析好的节点（可选，避免重复 RPC）
 }
 
 // ChannelDiffer 拉取频道差异，便于单元测试替身。
@@ -115,7 +117,7 @@ func SyncChannel(ctx context.Context, idx *index.Index, d ChannelDiffer, st Node
 		}
 		res.Rounds++
 
-		pulled, changed, removed, aerr := applyChanged(ctx, idx, st, diff.Changed)
+		pulled, changed, removed, aerr := applyChanged(ctx, idx, st, diff.Changed, diff.Nodes)
 		if aerr != nil {
 			return res, aerr
 		}
@@ -152,10 +154,34 @@ func SyncChannel(ctx context.Context, idx *index.Index, d ChannelDiffer, st Node
 	return res, fmt.Errorf(i18n.T("err.diff_rounds_exceeded"), maxDiffRounds, pts)
 }
 
-// applyChanged 应用一批变更事件；非节点消息直接忽略。
-func applyChanged(ctx context.Context, idx *index.Index, st NodeSource, ids []int) (pulled int, changed, removed []string, err error) {
+// applyChanged 应用一批变更事件；优先复用差异自带的已解析节点，缺失时批量一次 FetchNodes。
+func applyChanged(ctx context.Context, idx *index.Index, st NodeSource, ids []int, pre map[int]telegramstore.NodeInfo) (pulled int, changed, removed []string, err error) {
+	if len(ids) == 0 {
+		return 0, nil, nil, nil
+	}
+	metas := make(map[int]telegramstore.NodeInfo, len(ids)+len(pre))
+	for k, v := range pre {
+		metas[k] = v
+	}
+	var missing []int
+	seenMissing := make(map[int]bool)
 	for _, id := range ids {
-		c, rm, handled, aerr := ApplyChange(ctx, idx, st, id)
+		if _, ok := metas[id]; !ok && !seenMissing[id] {
+			seenMissing[id] = true
+			missing = append(missing, id)
+		}
+	}
+	if len(missing) > 0 {
+		fetched, ferr := st.FetchNodes(ctx, missing)
+		if ferr != nil {
+			return 0, nil, nil, ferr
+		}
+		for k, v := range fetched {
+			metas[k] = v
+		}
+	}
+	for _, id := range ids {
+		c, rm, handled, aerr := applyNodeChange(ctx, idx, st, id, metas)
 		if aerr != nil {
 			return pulled, changed, removed, aerr
 		}

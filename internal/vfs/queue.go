@@ -326,6 +326,9 @@ func (d *FileSystem) uploadNow(ctx context.Context, p uploadJob, progress func(d
 		// 临时文件被截断/清空：重放也不会变好。清账后明确失败，
 		// 不能静默把用户刚传的文件吞掉
 		_ = tmp.Close()
+		if p.Thumb != "" {
+			_ = os.Remove(p.Thumb)
+		}
 		_ = d.idx.DeletePending(ctx, p.Path)
 		_ = os.Remove(p.Temp)
 		return queue.Permanent(errors.New(i18n.T("err.upload_incomplete")))
@@ -353,18 +356,24 @@ func (d *FileSystem) uploadNow(ctx context.Context, p uploadJob, progress func(d
 		}
 		_ = tmp.Close()
 		_ = d.idx.DeletePending(ctx, p.Path)
+		if p.Thumb != "" {
+			_ = os.Remove(p.Thumb)
+		}
 		_ = os.Remove(p.Temp)
 		return nil
 	}
 	cerr := helper.commitAt(ctx, tmp, p, progress)
 	_ = tmp.Close()
 	if cerr != nil {
-		if ctx.Err() != nil {
-			// 用户取消：临时文件和账本一起清掉。
-			// 只清队列不改账本的话，下次启动 ResumePending 会把刚取消的任务又排回来
+		if queue.IsCancelled(ctx) {
+			// 仅在明确为用户取消时清掉临时文件、缩略图和账本；
+			// 进程停机取消时保留它们，以便下次重启重排继续。
 			bg := context.WithoutCancel(ctx)
 			_ = d.idx.DeletePending(bg, p.Path)
 			_ = os.Remove(p.Temp)
+			if p.Thumb != "" {
+				_ = os.Remove(p.Thumb)
+			}
 		}
 		return cerr
 	}

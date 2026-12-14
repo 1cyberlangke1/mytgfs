@@ -79,10 +79,16 @@ func (d *FileSystem) track(name string, done, total int64, kind string) {
 	}
 	d.trMu.Lock()
 	if done >= total {
-		delete(d.tr, name)
-		d.trMu.Unlock()
-		d.notifyProgress()
-		return
+		if d.trRefs[name] <= 1 {
+			_, existed := d.tr[name]
+			delete(d.tr, name)
+			d.trMu.Unlock()
+			if existed {
+				d.notifyProgress()
+			}
+			return
+		}
+		done = total
 	}
 	if d.tr == nil {
 		d.tr = make(map[string]*Transfer)
@@ -100,12 +106,56 @@ func (d *FileSystem) track(name string, done, total int64, kind string) {
 	d.notifyProgress()
 }
 
-// untrack 移除一条下载进度。
+// untrack 按路径移除追踪记录，仅当 d.tr 中确有该记录时才通知进度。
 func (d *FileSystem) untrack(name string) {
 	d.trMu.Lock()
+	_, existed := d.tr[name]
 	delete(d.tr, name)
+	delete(d.trRefs, name)
 	d.trMu.Unlock()
-	d.notifyProgress()
+	if existed {
+		d.notifyProgress()
+	}
+}
+
+// trackHandle 为读句柄登记引用并记录传输进度。
+func (f *file) trackProgress(done int64) {
+	if f.node == nil || f.node.Size < transferMinSize {
+		return
+	}
+	f.d.trMu.Lock()
+	if !f.tracked {
+		f.tracked = true
+		if f.d.trRefs == nil {
+			f.d.trRefs = make(map[string]int)
+		}
+		f.d.trRefs[f.name]++
+	}
+	f.d.trMu.Unlock()
+	f.d.track(f.name, done, f.node.Size, f.transferKind())
+}
+
+// untrack 仅在当前句柄曾登记过追踪且引用归零、d.tr 中确有记录时移除并通知进度。
+func (f *file) untrack() {
+	f.d.trMu.Lock()
+	if !f.tracked {
+		f.d.trMu.Unlock()
+		return
+	}
+	f.tracked = false
+	refs := f.d.trRefs[f.name] - 1
+	if refs > 0 {
+		f.d.trRefs[f.name] = refs
+		f.d.trMu.Unlock()
+		return
+	}
+	delete(f.d.trRefs, f.name)
+	_, existed := f.d.tr[f.name]
+	delete(f.d.tr, f.name)
+	f.d.trMu.Unlock()
+	if existed {
+		f.d.notifyProgress()
+	}
 }
 
 // Transfers 返回当前下载进度快照，按路径排序。

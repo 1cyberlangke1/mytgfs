@@ -42,7 +42,7 @@ func List(ctx context.Context, api API) ([]Item, error) {
 		// 单次 getDialogs 最多回 200 条；账号拥有的频道可能更多，
 		// 用 offset_id 续拉，直到返回条数不足一页。
 		offsetID := 0
-		for page := 0; page < maxDialogPages; page++ {
+		for range maxDialogPages {
 			req := &tg.MessagesGetDialogsRequest{
 				OffsetPeer: &tg.InputPeerEmpty{},
 				OffsetID:   offsetID,
