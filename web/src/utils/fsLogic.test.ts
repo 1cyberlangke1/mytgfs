@@ -5,8 +5,10 @@ import {
   MAX_SINGLE_FILE_BYTES,
   apportionPercents,
   buildBreadcrumbs,
+  buildPathById,
   canMoveItemsToFolder,
   collectRecursiveDeleteIds,
+  computeDirectorySizes,
   computeDirectoryStats,
   computeOverviewSummary,
   formatBytes,
@@ -132,6 +134,75 @@ describe('computeDirectoryStats', () => {
   it('只统计本卷，不串卷', () => {
     const other = [...files, item({ id: 'x', name: 'x.bin', parentId: null, volumeId: 'v2', size: 9 })];
     expect(computeDirectoryStats(other, 'v1', null).totalBytes).toBe(650);
+  });
+});
+
+describe('computeDirectorySizes / buildPathById', () => {
+  const nested: FileItem[] = [
+    ...files,
+    item({ id: 'sub', name: 'sub', isDir: true, parentId: 'docs', size: 0 }),
+    item({ id: 'deep', name: 'deep.bin', parentId: 'sub', size: 7 }),
+    item({ id: 'other-vol-file', name: 'o.bin', parentId: 'docs', volumeId: 'v2', size: 999 }),
+  ];
+
+  it('与 computeDirectoryStats 的 totalBytes 逐目录等价', () => {
+    const sizes = computeDirectorySizes(nested);
+    for (const f of nested.filter((x) => x.isDir)) {
+      expect(sizes.get(f.id)).toBe(computeDirectoryStats(nested, f.volumeId, f.id).totalBytes);
+    }
+    expect(sizes.get('docs')).toBe(307);
+    expect(sizes.get('pics')).toBe(300);
+    expect([...sizes.keys()].sort()).toEqual(['docs', 'pics', 'sub']);
+  });
+
+  it('vol 过滤只统计该卷目录', () => {
+    const sizes = computeDirectorySizes(nested, 'v1');
+    expect(sizes.has('sub')).toBe(true);
+    expect(sizes.get('docs')).toBe(307);
+    expect(computeDirectorySizes(nested, 'v2').size).toBe(0);
+  });
+
+  it('父子环不死循环且结果有限', () => {
+    const cyc = [
+      item({ id: 'x', name: 'x', isDir: true, parentId: 'y' }),
+      item({ id: 'y', name: 'y', isDir: true, parentId: 'x' }),
+      item({ id: 'cf', name: 'cf.bin', parentId: 'x', size: 10 }),
+    ];
+    const sizes = computeDirectorySizes(cyc);
+    expect(Number.isFinite(sizes.get('x') ?? NaN)).toBe(true);
+    expect(Number.isFinite(sizes.get('y') ?? NaN)).toBe(true);
+    expect(sizes.get('x')).toBe(10);
+  });
+
+  it('buildPathById 与 getItemFullPath 逐项等价（含环）', () => {
+    const byId = buildPathById(nested);
+    for (const f of nested) expect(byId.get(f.id)).toBe(getItemFullPath(nested, f));
+    const cyc = [
+      item({ id: 'x', name: 'x', isDir: true, parentId: 'y' }),
+      item({ id: 'y', name: 'y', isDir: true, parentId: 'x' }),
+      item({ id: 'cf', name: 'cf.bin', parentId: 'x', size: 10 }),
+    ];
+    const cycPaths = buildPathById(cyc);
+    for (const f of cyc) expect(cycPaths.get(f.id)).toBe(getItemFullPath(cyc, f));
+  });
+
+  it('2000 节点深链线性完成且汇总正确', () => {
+    const big: FileItem[] = [];
+    const N = 1000;
+    for (let i = 0; i < N; i += 1) {
+      big.push(item({ id: `d${i}`, name: `d${i}`, isDir: true, parentId: i === 0 ? null : `d${i - 1}`, size: 0 }));
+      big.push(item({ id: `f${i}`, name: `f${i}.bin`, parentId: `d${i}`, size: i + 1 }));
+    }
+    const started = performance.now();
+    const sizes = computeDirectorySizes(big);
+    const paths = buildPathById(big);
+    const elapsed = performance.now() - started;
+    const want = (N * (N + 1)) / 2;
+    expect(sizes.get('d0')).toBe(want);
+    expect(sizes.get(`d${N - 1}`)).toBe(N);
+    expect(paths.get(`f${N - 1}`)?.endsWith(`f${N - 1}.bin`)).toBe(true);
+    expect(paths.get(`f${N - 1}`)).toBe(getItemFullPath(big, big[big.length - 1]!));
+    expect(elapsed).toBeLessThan(1000);
   });
 });
 

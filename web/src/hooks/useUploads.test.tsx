@@ -5,7 +5,7 @@
 // 输入：高频 onProgress 回调（50 次）、连续完成的 3 个文件
 // 输出：uploadTasks 的已传字节、reloadFiles 调用次数
 // 预期：窗口内只落首个进度、尾巴补齐最后一个中间值，
-//       ratio=1 立即落到 100%；3 文件连续完成只合并刷新一轮喵
+//       ratio=1 立即落到 100%；3 文件连续完成只合并刷新一轮
 import { act, cleanup, renderHook } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi, type Mock } from 'vitest';
 import type { Translations } from '../utils/i18n';
@@ -121,7 +121,7 @@ describe('useUploads 进度节流与批量刷新', () => {
     await act(async () => {
       for (let i = 1; i <= 50; i++) onProgress!(i / 100);
     });
-    // 节流：窗口内只落第一帧，没有整表反复重渲染到 50% 喵
+    // 节流：窗口内只落第一帧，没有整表反复重渲染到 50% 
     expect(result.current.uploadTasks[0]!.transferredBytes).toBe(10);
 
     await act(async () => {
@@ -129,7 +129,7 @@ describe('useUploads 进度节流与批量刷新', () => {
     });
     expect(result.current.uploadTasks[0]!.transferredBytes).toBe(500);
 
-    // 终点立即 flush，不等节流窗口喵
+    // 终点立即 flush，不等节流窗口
     await act(async () => {
       onProgress!(1);
     });
@@ -155,7 +155,7 @@ describe('useUploads 进度节流与批量刷新', () => {
     await flushMicrotasks();
 
     expect(result.current.uploadTasks).toHaveLength(3);
-    // 批量窗口内不刷，等连续完成攒完再合并喵
+    // 批量窗口内不刷，等连续完成攒完再合并
     expect(reloadFiles).not.toHaveBeenCalled();
 
     await act(async () => {

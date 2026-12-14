@@ -2,7 +2,7 @@
 //
 // 输入：用户选中的视频 File
 // 输出：JPEG Blob；不适用或解码失败返回 null
-// 预期：按 32KB 预算与最坏 bpp 算出缩放比例，质量 55%，只编码一次喵
+// 预期：按 32KB 预算与最坏 bpp 算出缩放比例，质量 55%，只编码一次
 
 const THUMB_BUDGET_BYTES = 32 << 10;
 // 最坏每像素位数：质量 55% 下的高噪点画面按 2.5 bit/px 估
@@ -97,7 +97,7 @@ export async function makeVideoThumb(file: File): Promise<Blob | null> {
     return null;
   } finally {
     URL.revokeObjectURL(url);
-    // 与 poster.ts 一致：摘掉 src 并 load() 让浏览器立即释放解码缓冲喵
+    // 与 poster.ts 一致：摘掉 src 并 load() 让浏览器立即释放解码缓冲
     video.removeAttribute('src');
     video.load();
   }

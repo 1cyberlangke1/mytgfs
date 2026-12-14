@@ -5,7 +5,7 @@
 // 输入：大于一个分片（4 MiB）的 File
 // 输出：每片的请求体与进度回调
 // 预期：XHR 收到的是 Blob 而非 ArrayBuffer，不做整块拷贝；
-//       缩略图 PUT 的 body 同样是 Blob；进度最终到达 1 喵
+//       缩略图 PUT 的 body 同样是 Blob；进度最终到达 1 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 vi.mock('./utils/videoThumb', () => ({
@@ -21,7 +21,7 @@ interface FetchCall {
   init?: RequestInit;
 }
 
-// FakeXHR 只记录请求体并回一个确认 offset；进度按整片 loaded 触发一次喵
+// FakeXHR 只记录请求体并回一个确认 offset；进度按整片 loaded 触发一次
 class FakeXHR {
   static instances: FakeXHR[] = [];
 

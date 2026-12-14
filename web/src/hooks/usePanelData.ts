@@ -109,6 +109,55 @@ const connOf = (st?: ApiState['status']): ConnectionStatus => {
   }
 };
 
+// volumesEqual 判断两次卷摘要是否等价；等价时保留旧引用避免无效重渲染。
+function volumesEqual(a: VolumeInfo[], b: VolumeInfo[]): boolean {
+  if (a.length !== b.length) return false;
+  return a.every((v, i) => {
+    const n = b[i];
+    return (
+      !!n &&
+      v.id === n.id &&
+      v.name === n.name &&
+      (v.title ?? '') === (n.title ?? '') &&
+      (v.cover ?? '') === (n.cover ?? '')
+    );
+  });
+}
+
+// capsEqual 判断能力位对象是否等价（键固定，逐键比较布尔值）。
+function capsEqual(
+  a: Record<string, boolean>,
+  b: Record<string, boolean>
+): boolean {
+  const keys = Object.keys(b);
+  return keys.length === Object.keys(a).length && keys.every((k) => a[k] === b[k]);
+}
+
+// tasksEqual 判断两次服务端任务列表是否等价；createdAt 每次映射都变，故不参与比较。
+function tasksEqual(a: TransferTask[], b: TransferTask[]): boolean {
+  if (a.length !== b.length) return false;
+  return a.every((t, i) => {
+    const n = b[i];
+    return (
+      !!n &&
+      t.id === n.id &&
+      t.fileName === n.fileName &&
+      t.volumeId === n.volumeId &&
+      t.direction === n.direction &&
+      t.size === n.size &&
+      t.transferredBytes === n.transferredBytes &&
+      t.state === n.state &&
+      t.speedBps === n.speedBps &&
+      t.errorMessage === n.errorMessage &&
+      t.category === n.category &&
+      t.opKind === n.opKind &&
+      t.queueVolume === n.queueVolume &&
+      t.queueJobId === n.queueJobId &&
+      t.phase === n.phase
+    );
+  });
+}
+
 export function usePanelData(p: {
   tRef: MutableRefObject<Translations>;
   localeRef: MutableRefObject<Locale>;
@@ -146,11 +195,11 @@ export function usePanelData(p: {
   const onConnectedRef = useRef<() => void>(() => {});
   const downloadSpeed = useRef(new Map<string, { bytes: number; at: number }>());
   const restoredFolder = useRef<string | null>(null);
-  // initialLoadRef 是启动首拉的单飞承诺：onConnect 与 effect 首拉共用，只做一次喵
+  // initialLoadRef 是启动首拉的单飞承诺：onConnect 与 effect 首拉共用，只做一次
   const initialLoadRef = useRef<Promise<void> | null>(null);
-  // connectCountRef 数 onConnect 次数：第一次是冷启动，后续才是重连喵
+  // connectCountRef 数 onConnect 次数：第一次是冷启动，后续才是重连
   const connectCountRef = useRef(0);
-  // dirtyRef 是页面不可见期间攒下的待补拉标记，可见时合并补拉一次并清零喵
+  // dirtyRef 是页面不可见期间攒下的待补拉标记，可见时合并补拉一次并清零
   const dirtyRef = useRef({ status: false, files: false, downloads: false, settings: false });
   const lastVisibleFlushRef = useRef(0);
 
@@ -184,18 +233,21 @@ export function usePanelData(p: {
     try {
       const st = await getState();
       const names = st.volumes.map((v) => v.name);
-      setVolumes(st.volumes.map((v) => ({ id: v.name, name: v.name, title: v.title ?? '', cover: v.cover ?? '' })));
+      const nextVolumes = st.volumes.map((v) => ({ id: v.name, name: v.name, title: v.title ?? '', cover: v.cover ?? '' }));
+      setVolumes((prev) => (volumesEqual(prev, nextVolumes) ? prev : nextVolumes));
       setActiveVolumeId((cur) => pickActiveVolume(preferredVolume.current, cur, names));
       // 断线恢复才触发 onConnected 补拉；connecting→connected 是冷启动首次连接，
-      // 初始拉取本身已覆盖，不触发可避免 getState/listFiles 重复拉取喵
+      // 初始拉取本身已覆盖，不触发可避免 getState/listFiles 重复拉取
       const next = connOf(st.status);
       const prev = connRef.current;
       if (next === 'connected' && prev !== 'connected' && prev !== 'connecting') onConnectedRef.current();
       connRef.current = next;
       setConnectionStatus(next);
-      setServerTransfers(sampleDownloads(st.status?.transfers ?? []));
-      setServerQueue((st.status?.queue ?? []).map(queueFromServer));
-      setCaps({
+      const nextTransfers = sampleDownloads(st.status?.transfers ?? []);
+      setServerTransfers((prev) => (tasksEqual(prev, nextTransfers) ? prev : nextTransfers));
+      const nextQueue = (st.status?.queue ?? []).map(queueFromServer);
+      setServerQueue((prev) => (tasksEqual(prev, nextQueue) ? prev : nextQueue));
+      const nextCaps = {
         createVolume: Boolean(st.caps?.createVolume),
         deleteVolume: Boolean(st.caps?.deleteVolume),
         attachVolume: Boolean(st.caps?.attachVolume),
@@ -204,7 +256,8 @@ export function usePanelData(p: {
         autostart: Boolean(st.caps?.autostart),
         cover: Boolean(st.caps?.cover),
         rebuild: Boolean(st.caps?.rebuild),
-      });
+      };
+      setCaps((prev) => (capsEqual(prev, nextCaps) ? prev : nextCaps));
       setLoginReady(typeof st.login_ready === 'boolean' ? st.login_ready : null);
       clearProblem('state');
       return names;
@@ -293,7 +346,7 @@ export function usePanelData(p: {
     const state = throttle(400, () => void reloadState());
     const fileR = throttle(1000, () => void reloadFiles());
     const dl = throttle(400, () => void reloadDownloads());
-    // 页面不可见时不发请求，只攒脏标记；回到可见时由 flushDirty 合并补拉喵
+    // 页面不可见时不发请求，只攒脏标记；回到可见时由 flushDirty 合并补拉
     const isHidden = () => document.hidden === true || document.visibilityState === 'hidden';
     const fireState = () => {
       if (isHidden()) dirtyRef.current.status = true;
@@ -318,7 +371,7 @@ export function usePanelData(p: {
     };
     onConnectedRef.current = refreshAll;
     // ensureInitialLoad 是冷启动首拉的单飞入口：桌面端 onConnect 同步触发、
-    // 网页端 ready 异步触发、effect 首拉都会走到这里，只执行一次喵
+    // 网页端 ready 异步触发、effect 首拉都会走到这里，只执行一次
     const ensureInitialLoad = () => {
       if (!initialLoadRef.current) {
         initialLoadRef.current = (async () => {
@@ -348,7 +401,7 @@ export function usePanelData(p: {
         },
       },
       {
-        // 第一次连接只是冷启动信号：走单飞首拉不重复请求；之后是重连，走全量刷新喵
+        // 第一次连接只是冷启动信号：走单飞首拉不重复请求；之后是重连，走全量刷新
         onConnect: () => {
           connectCountRef.current += 1;
           if (connectCountRef.current === 1) void ensureInitialLoad();
@@ -359,10 +412,10 @@ export function usePanelData(p: {
       }
     );
 
-    // 先订阅再首拉：订阅前发生的变化由这次拉取覆盖；与 onConnect 共用单飞承诺喵
+    // 先订阅再首拉：订阅前发生的变化由这次拉取覆盖；与 onConnect 共用单飞承诺
     void ensureInitialLoad();
 
-    // flushDirty 把不可见期间攒下的脏标记合并补拉一次并清零；无脏标记返回 false 喵
+    // flushDirty 把不可见期间攒下的脏标记合并补拉一次并清零；无脏标记返回 false 
     const flushDirty = (): boolean => {
       if (isHidden()) return false;
       const d = dirtyRef.current;
@@ -379,7 +432,7 @@ export function usePanelData(p: {
       void flushDirty();
     };
     // focus 常紧随 visibilitychange：脏标记已被补拉清零后不要再拉一遍；
-    // 无脏标记时保留原有的聚焦补拉（宿主 webview 可能晚于挂载才显示）喵
+    // 无脏标记时保留原有的聚焦补拉（宿主 webview 可能晚于挂载才显示）
     const onFocus = () => {
       if (isHidden()) return;
       if (flushDirty()) return;
@@ -398,6 +451,10 @@ export function usePanelData(p: {
       window.removeEventListener('focus', onFocus);
       document.removeEventListener('visibilitychange', onVisibilityChange);
       unsubscribe();
+      onConnectedRef.current = () => {};
+      // StrictMode 模拟卸载会保留 ref：连接计数清零，使重挂后的首次 onConnect
+      // 仍走单飞首拉入口；initialLoadRef 故意不清，重挂复用同一承诺不重复拉取。
+      connectCountRef.current = 0;
     };
   }, [reloadState, reloadFiles, reloadSettings]);
 

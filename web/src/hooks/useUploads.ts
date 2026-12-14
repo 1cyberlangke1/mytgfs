@@ -23,9 +23,9 @@ import { buildDirIndex, detectConflicts, resolveUploadConflicts, type ConflictAc
 
 // MAX_PARALLEL_UPLOADS 是客户端同时在传的文件数：会话有空闲回收，3 路既跑满带宽也留得住会话。
 const MAX_PARALLEL_UPLOADS = 3;
-// 上传进度两次落状态的最小间隔：XHR progress 高频触发时整表重渲染太贵，尾部由定时器补齐喵
+// 上传进度两次落状态的最小间隔：XHR progress 高频触发时整表重渲染太贵，尾部由定时器补齐
 export const UPLOAD_PROGRESS_THROTTLE_MS = 120;
-// 单文件完成后延迟合并刷新索引的窗口：连续完成只刷一次全量列表喵
+// 单文件完成后延迟合并刷新索引的窗口：连续完成只刷一次全量列表
 export const UPLOAD_RELOAD_BATCH_MS = 300;
 
 type Input = {
@@ -78,7 +78,7 @@ export function useUploads(p: {
   //
   // 输入：任务 id、文件总字节数、0..1 进度比
   // 输出：无，更新 uploadTasks 中该任务的已传字节与速率
-  // 预期：只在节流放行时调用，速率仍按两次采样差计算喵
+  // 预期：只在节流放行时调用，速率仍按两次采样差计算
   const applyUploadProgress = (id: string, size: number, ratio: number) => {
     const bytes = Math.round(size * ratio);
     const now = performance.now();
@@ -94,7 +94,7 @@ export function useUploads(p: {
   //
   // 输入：任务 id、文件总字节数、0..1 进度比
   // 输出：无
-  // 预期：至多每 120ms 落一次状态；0 与 1（起止点）立即落，保证首尾准确喵
+  // 预期：至多每 120ms 落一次状态；0 与 1（起止点）立即落，保证首尾准确
   const handleUploadProgress = (id: string, size: number, ratio: number) => {
     let entry = progressState.current.get(id);
     if (!entry) {
@@ -124,18 +124,18 @@ export function useUploads(p: {
     }
   };
 
-  // clearProgressThrottle 取消某任务尚未触发的节流尾巴，防止完成后回写旧字节数喵
+  // clearProgressThrottle 取消某任务尚未触发的节流尾巴，防止完成后回写旧字节数
   const clearProgressThrottle = (id: string) => {
     const entry = progressState.current.get(id);
     if (entry?.timer !== null && entry?.timer !== undefined) window.clearTimeout(entry.timer);
     progressState.current.delete(id);
   };
 
-  // scheduleReloadAfterUpload 合并连续完成文件的索引刷新：窗口内只刷一次喵
+  // scheduleReloadAfterUpload 合并连续完成文件的索引刷新：窗口内只刷一次
   //
   // 输入：刚传完文件的卷 id
   // 输出：无，300ms 后按卷集合合并调用 reloadFiles + reloadState
-  // 预期：10 个文件接连完成只触发一轮全量刷新，不触发 10 次喵
+  // 预期：10 个文件接连完成只触发一轮全量刷新，不触发 10 次
   const scheduleReloadAfterUpload = (volumeId: string) => {
     reloadBatchVolumes.current.add(volumeId);
     if (reloadBatchTimer.current !== null) window.clearTimeout(reloadBatchTimer.current);
@@ -199,7 +199,7 @@ export function useUploads(p: {
           if (cur) cur.sessionId = id;
         }
       );
-      // 先清节流尾巴再落完成态，避免尾巴把已重置的字节数又写回去喵
+      // 先清节流尾巴再落完成态，避免尾巴把已重置的字节数又写回去
       clearProgressThrottle(task.id);
       // commit 只等到任务落库：Telegram 上传在队列里继续，字节进度由队列快照接管
       patchTask(task.id, {
@@ -222,7 +222,7 @@ export function useUploads(p: {
       // 传完就不再需要 File 与速率采样：留着会把整份文件钉在内存里
       uploadInputs.current.delete(task.id);
       uploadSpeed.current.delete(task.id);
-      // 不再每文件全量刷新：攒一批连续完成，300ms 后合并刷一轮喵
+      // 不再每文件全量刷新：攒一批连续完成，300ms 后合并刷一轮
       scheduleReloadAfterUpload(input.volumeId);
     } catch (err) {
       clearProgressThrottle(task.id);

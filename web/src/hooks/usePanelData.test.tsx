@@ -6,7 +6,8 @@
 //       不可见期间的推送事件、恢复可见后的 visibilitychange/focus
 // 输出：getState/listFiles/getSettings/getDownloads 的调用次数
 // 预期：冷启动只拉一轮；隐藏期间零请求只攒脏标记，
-//       可见时合并补拉一轮且 focus 不重复拉；重连恢复照常全量刷新喵
+//       可见时合并补拉一轮且 focus 不重复拉；重连恢复照常全量刷新
+import { StrictMode } from 'react';
 import { act, cleanup, renderHook } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi, type Mock } from 'vitest';
 import type { Translations } from '../utils/i18n';
@@ -50,7 +51,7 @@ const connectedState = {
   status: { state_code: 'connected' },
 };
 
-// flush 推完微任务链并按需推进假时钟，让节流尾巴有机会执行喵
+// flush 推完微任务链并按需推进假时钟，让节流尾巴有机会执行
 async function flush(ms = 0): Promise<void> {
   await act(async () => {
     await vi.advanceTimersByTimeAsync(ms);
@@ -108,7 +109,7 @@ describe('usePanelData 启动去重与隐藏补拉', () => {
     expect(listFiles).toHaveBeenCalledTimes(1);
     expect(getSettings).toHaveBeenCalledTimes(1);
 
-    // 模拟网页版 ready 晚到（首次连接信号）：仍不重复首拉喵
+    // 模拟网页版 ready 晚到（首次连接信号）：仍不重复首拉
     await act(async () => {
       push.opts?.onConnect?.();
     });
@@ -170,7 +171,7 @@ describe('usePanelData 启动去重与隐藏补拉', () => {
     expect(getSettings).toHaveBeenCalledTimes(baseSettings + 1);
     expect(reloadDownloads).toHaveBeenCalledTimes(1);
 
-    // focus 紧随其后：脏标记已清，去重窗口内不再补拉喵
+    // focus 紧随其后：脏标记已清，去重窗口内不再补拉
     await act(async () => {
       window.dispatchEvent(new Event('focus'));
     });
@@ -201,5 +202,44 @@ describe('usePanelData 启动去重与隐藏补拉', () => {
 
     expect((listFiles as Mock).mock.calls.length).toBeGreaterThan(baseFiles);
     expect(reloadDownloads).toHaveBeenCalled();
+  });
+
+  it('相同状态重复推送时 volumes/caps/serverQueue/serverTransfers 保留旧引用', async () => {
+    const view = mountPanel(reloadDownloads);
+    await flush();
+    const volumesBefore = view.result.current.volumes;
+    const capsBefore = view.result.current.caps;
+    const queueBefore = view.result.current.serverQueue;
+    const transfersBefore = view.result.current.serverTransfers;
+
+    await act(async () => {
+      push.handlers?.status?.();
+    });
+    await flush(600);
+
+    expect(getState).toHaveBeenCalledTimes(2);
+    expect(view.result.current.volumes).toBe(volumesBefore);
+    expect(view.result.current.caps).toBe(capsBefore);
+    expect(view.result.current.serverQueue).toBe(queueBefore);
+    expect(view.result.current.serverTransfers).toBe(transfersBefore);
+  });
+
+  it('StrictMode 重挂后仍只首拉一轮', async () => {
+    renderHook(
+      () =>
+        usePanelData({
+          tRef: { current: translations },
+          localeRef: { current: 'zh-CN' },
+          setProblem: vi.fn(),
+          clearProblem: vi.fn(),
+          reloadDownloads,
+        }),
+      { wrapper: StrictMode }
+    );
+    await flush(600);
+
+    expect(getState).toHaveBeenCalledTimes(1);
+    expect(listFiles).toHaveBeenCalledTimes(1);
+    expect(getSettings).toHaveBeenCalledTimes(1);
   });
 });

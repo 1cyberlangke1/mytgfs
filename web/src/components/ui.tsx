@@ -179,6 +179,34 @@ export const Button = React.forwardRef<HTMLButtonElement, ButtonProps>(
 );
 Button.displayName = 'Button';
 
+export interface PlainButtonProps extends React.ButtonHTMLAttributes<HTMLButtonElement> {
+  children?: React.ReactNode;
+}
+
+/**
+ * 轻量普通按钮：原生 button + CSS transition/active:scale-95 按压反馈。
+ *
+ * 输入：原生 button 属性（type 默认 button），className 追加合并。
+ * 输出：普通 button 元素，不挂 framer-motion/useSpring。
+ * 预期：供数百行高频列表的图标按钮使用，避免每行一个弹簧实例；外观与 Button ghost icon 一致。
+ */
+export const PlainButton = React.forwardRef<HTMLButtonElement, PlainButtonProps>(
+  ({ className, type = 'button', children, ...props }, ref) => (
+    <button
+      ref={ref}
+      type={type}
+      className={cn(
+        'inline-flex h-8 w-8 shrink-0 cursor-pointer select-none items-center justify-center gap-2 whitespace-nowrap rounded-lg text-xs font-medium text-zinc-600 transition-transform duration-100 hover:bg-zinc-200/60 hover:text-zinc-900 active:scale-95 active:bg-zinc-200 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500/40 disabled:pointer-events-none disabled:opacity-50 dark:text-zinc-400 dark:hover:bg-zinc-800/70 dark:hover:text-zinc-100 dark:active:bg-zinc-800',
+        className
+      )}
+      {...props}
+    >
+      {children}
+    </button>
+  )
+);
+PlainButton.displayName = 'PlainButton';
+
 export interface SwitchProps {
   id?: string;
   checked: boolean;

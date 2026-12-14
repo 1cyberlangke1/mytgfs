@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   ArrowDown,
@@ -23,7 +23,6 @@ import {
 import { motion } from 'motion/react';
 import type {
   ConnectionStatus,
-  FileCategory,
   FileItem,
   Locale,
   ManageableChannel,
@@ -33,10 +32,10 @@ import type {
 } from '../types';
 import {
   buildBreadcrumbs,
+  buildPathById,
   canMoveItemsToFolder,
-  computeDirectoryStats,
+  computeDirectorySizes,
   formatBytes,
-  getItemFullPath,
   searchFilesRecursively,
   sortFileItems,
   volumeDisplayName,
@@ -59,7 +58,7 @@ import { sourcesFromFiles, type UploadSource } from '../utils/uploadPlan';
 import { runViewTransition } from '../utils/viewTransition';
 import { listChannels as apiListChannels } from '../api';
 import { errText } from '../utils/errorText';
-import { Button, Input, IOS_BOUNCE_SPRING, Select, useInterruptibleViewSpring } from './ui';
+import { Button, Input, IOS_BOUNCE_SPRING, PlainButton, Select, useInterruptibleViewSpring } from './ui';
 import { FileThumb, RichFileTypeEmblem } from './VisualAssets';
 import { UploadMenu } from './UploadMenu';
 import { FilesDialogs } from './FilesDialogs';
@@ -146,6 +145,246 @@ function suggestVolumeName(title: string, id: number): string {
   return cleaned || `ch-${id}`;
 }
 
+/** 搜索命中高亮：把命中的子串包进 mark，其余原文直出。 */
+function highlightText(text: string, searchTerm: string): React.ReactNode {
+  const needle = searchTerm.trim().toLowerCase();
+  if (!needle) return <>{text}</>;
+  const lower = text.toLowerCase();
+  const out: React.ReactNode[] = [];
+  let from = 0;
+  for (;;) {
+    const at = lower.indexOf(needle, from);
+    if (at < 0) {
+      if (from < text.length) out.push(text.slice(from));
+      break;
+    }
+    if (at > from) out.push(text.slice(from, at));
+    out.push(
+      <mark className="hit" key={at}>
+        {text.slice(at, at + needle.length)}
+      </mark>
+    );
+    from = at + needle.length;
+  }
+  return <>{out}</>;
+}
+
+function categoryVisual(item: FileItem, size: 'sm' | 'lg') {
+  return item.category === 'image' || item.category === 'video' ? (
+    <FileThumb name={item.name} category={item.category} thumbnailUrl={item.thumbnailUrl} size={size === 'lg' ? 'lg' : undefined} />
+  ) : (
+    <RichFileTypeEmblem category={item.category} size={size} />
+  );
+}
+
+function categoryLabelText(t: Translations, item: FileItem): string {
+  return item.isDir ? t.files.dirBadge : t.categories[item.category] || item.category;
+}
+
+interface FileRowHandlers {
+  onToggleSelect: (id: string) => void;
+  onCursor: (id: string) => void;
+  onNameAction: (item: FileItem) => void;
+  onPreview: (item: FileItem) => void;
+  onDownload: (item: FileItem) => void;
+  onEdit: (item: FileItem) => void;
+  onDelete: (id: string) => void;
+  onDragStart: (e: React.DragEvent, item: FileItem) => void;
+  onFolderDragOver: (e: React.DragEvent, folderId: string) => void;
+  onFolderDragLeave: () => void;
+  onFolderDrop: (e: React.DragEvent, folderId: string | null) => void;
+}
+
+interface RowActionsProps {
+  item: FileItem;
+  t: Translations;
+  canDownload: boolean;
+  withTitle: boolean;
+  onPreview: (item: FileItem) => void;
+  onDownload: (item: FileItem) => void;
+  onEdit: (item: FileItem) => void;
+  onDelete: (id: string) => void;
+}
+
+/**
+ * 行内图标按钮组：高频渲染，故意用 PlainButton 而非带弹簧的 Button，
+ * 避免每行挂数个 useSpring 实例。aria-label/title/回调与旧 Button 版一致。
+ */
+function RowActions({ item, t, canDownload, withTitle, onPreview, onDownload, onEdit, onDelete }: RowActionsProps) {
+  const title = (text: string) => (withTitle ? text : undefined);
+  return (
+    <>
+      {!item.isDir && (
+        <>
+          <PlainButton type="button" onClick={() => onPreview(item)} aria-label={`${t.files.actionPreview} ${item.name}`} title={title(t.files.actionPreview)}>
+            <Eye className="w-3.5 h-3.5" />
+          </PlainButton>
+          {canDownload && (
+            <PlainButton type="button" onClick={() => onDownload(item)} aria-label={`${t.files.actionDownload} ${item.name}`} title={title(t.files.actionDownload)}>
+              <Download className="w-3.5 h-3.5" />
+            </PlainButton>
+          )}
+        </>
+      )}
+      <PlainButton type="button" onClick={() => onEdit(item)} aria-label={`${t.files.actionRenameMove} ${item.name}`} title={title(t.files.actionRenameMove)}>
+        <Pencil className="w-3.5 h-3.5" />
+      </PlainButton>
+      <PlainButton type="button" onClick={() => onDelete(item.id)} aria-label={`${t.files.actionDelete} ${item.name}`} title={title(t.files.actionDelete)} className="hover:text-red-600 dark:hover:text-red-400">
+        <Trash2 className="w-3.5 h-3.5" />
+      </PlainButton>
+    </>
+  );
+}
+
+interface FileRowProps extends FileRowHandlers {
+  item: FileItem;
+  t: Translations;
+  locale: Locale;
+  isSelected: boolean;
+  isCursor: boolean;
+  isDropTarget: boolean;
+  showRowCv: boolean;
+  displaySize: number;
+  fullPath: string | undefined;
+  showFullPath: boolean;
+  searchTerm: string;
+  canDownload: boolean;
+  selectLabel: string;
+}
+
+/** 列表行：memo 隔离使游标/选中等局部状态变化不重渲染整页兄弟行。 */
+const FileRow = React.memo(function FileRow(p: FileRowProps) {
+  const { item, t, locale } = p;
+  return (
+    <div
+      data-file-id={item.id}
+      draggable
+      onDragStart={(e) => p.onDragStart(e, item)}
+      onDragOver={item.isDir ? (e) => p.onFolderDragOver(e, item.id) : undefined}
+      onDragLeave={item.isDir ? () => p.onFolderDragLeave() : undefined}
+      onDrop={item.isDir ? (e) => p.onFolderDrop(e, item.id) : undefined}
+      onMouseDown={() => p.onCursor(item.id)}
+      className={`p-3 md:px-4 md:py-2.5 flex flex-col md:grid md:grid-cols-12 md:items-center gap-2.5 transition-colors ${
+        p.isSelected ? 'bg-blue-500/[0.06] dark:bg-blue-500/[0.09]' : 'hover:bg-zinc-50/80 dark:hover:bg-white/[0.02]'
+      } ${item.isDir && p.isDropTarget ? 'drop-target' : ''} ${
+        p.isCursor ? 'ring-2 ring-inset ring-[#007AFF]/70 dark:ring-[#0A84FF]/70' : ''
+      } ${p.showRowCv ? 'row-cv' : ''}`}
+    >
+      <div className="md:col-span-5 flex items-center gap-3 min-w-0">
+        <label className="w-6 h-6 inline-flex items-center justify-center shrink-0 cursor-pointer">
+          <input
+            type="checkbox"
+            aria-label={p.selectLabel}
+            checked={p.isSelected}
+            onChange={() => p.onToggleSelect(item.id)}
+            className="w-4 h-4 rounded border-zinc-300 text-blue-600 focus:ring-blue-500 cursor-pointer"
+          />
+        </label>
+        {categoryVisual(item, 'sm')}
+        <div className="min-w-0 flex-1">
+          <button
+            type="button"
+            dir="ltr"
+            onClick={() => p.onNameAction(item)}
+            className="text-start text-sm font-medium text-zinc-900 dark:text-zinc-100 hover:text-blue-600 dark:hover:text-blue-400 truncate block w-full cursor-pointer"
+          >
+            {highlightText(item.name, p.searchTerm)}
+          </button>
+          <div className="flex flex-wrap items-center gap-1.5 text-xs tabular-nums text-zinc-500 dark:text-zinc-400 mt-0.5">
+            <span>{categoryLabelText(t, item)}</span>
+            {p.showFullPath && (
+              <>
+                <span aria-hidden="true">·</span>
+                <span dir="ltr" className="truncate max-w-[180px] font-mono">{p.fullPath}</span>
+              </>
+            )}
+            <span className="md:hidden" aria-hidden="true">·</span>
+            <span dir="ltr" className="md:hidden">{formatBytes(p.displaySize, 2, locale)}</span>
+            <span className="md:hidden" aria-hidden="true">·</span>
+            <span className="md:hidden">{formatDateTime(item.updatedAt, locale)}</span>
+          </div>
+        </div>
+      </div>
+      <div dir="ltr" className="hidden md:block md:col-span-2 text-end pe-4 font-mono tabular-nums text-xs text-zinc-700 dark:text-zinc-300">
+        {formatBytes(p.displaySize, 2, locale)}
+      </div>
+      <div className="hidden md:block md:col-span-2 text-end pe-4 font-mono tabular-nums text-xs text-zinc-500 dark:text-zinc-400">
+        {formatDateTime(item.updatedAt, locale)}
+      </div>
+      <div className="md:col-span-3 flex items-center justify-end gap-1">
+        <RowActions item={item} t={t} canDownload={p.canDownload} withTitle onPreview={p.onPreview} onDownload={p.onDownload} onEdit={p.onEdit} onDelete={p.onDelete} />
+      </div>
+    </div>
+  );
+});
+
+interface FileCardProps extends FileRowHandlers {
+  item: FileItem;
+  t: Translations;
+  locale: Locale;
+  isSelected: boolean;
+  isCursor: boolean;
+  isDropTarget: boolean;
+  displaySize: number;
+  searchTerm: string;
+  canDownload: boolean;
+  selectLabel: string;
+}
+
+/** 网格卡：与 FileRow 同为 memo 子组件，行内按钮同用 PlainButton。 */
+const FileCard = React.memo(function FileCard(p: FileCardProps) {
+  const { item, t, locale } = p;
+  return (
+    <div
+      data-file-id={item.id}
+      draggable
+      onDragStart={(e) => p.onDragStart(e, item)}
+      onDragOver={item.isDir ? (e) => p.onFolderDragOver(e, item.id) : undefined}
+      onDragLeave={item.isDir ? () => p.onFolderDragLeave() : undefined}
+      onDrop={item.isDir ? (e) => p.onFolderDrop(e, item.id) : undefined}
+      onMouseDown={() => p.onCursor(item.id)}
+      className={`rounded-xl border border-zinc-200/80 dark:border-zinc-800/80 bg-zinc-50/40 dark:bg-zinc-900/40 overflow-hidden flex flex-col justify-between transition-all ${
+        p.isSelected ? 'ring-2 ring-blue-500' : ''
+      } ${item.isDir && p.isDropTarget ? 'drop-target' : ''} ${
+        p.isCursor ? 'ring-2 ring-[#007AFF]/70 dark:ring-[#0A84FF]/70' : ''
+      }`}
+    >
+      <div>
+        <div className="relative h-32 bg-zinc-900/5 dark:bg-black/40 flex items-center justify-center overflow-hidden border-b border-zinc-200/60 dark:border-zinc-800/60">
+          {categoryVisual(item, 'lg')}
+          <label className="absolute top-2 start-2 w-8 h-8 inline-flex items-center justify-center cursor-pointer">
+            <input
+              type="checkbox"
+              aria-label={p.selectLabel}
+              checked={p.isSelected}
+              onChange={() => p.onToggleSelect(item.id)}
+              className="w-4 h-4 rounded border-zinc-300 text-blue-600 focus:ring-blue-500 cursor-pointer"
+            />
+          </label>
+        </div>
+        <div className="p-3.5">
+          <button
+            type="button"
+            dir="ltr"
+            onClick={() => p.onNameAction(item)}
+            className="text-start text-sm font-medium text-zinc-900 dark:text-zinc-100 hover:text-blue-600 dark:hover:text-blue-400 truncate block w-full cursor-pointer"
+          >
+            {highlightText(item.name, p.searchTerm)}
+          </button>
+          <div className="flex items-center gap-1.5 text-xs tabular-nums text-zinc-500 dark:text-zinc-400 mt-1">
+            <span>{categoryLabelText(t, item)}</span>
+            <span aria-hidden="true">·</span>
+            <span dir="ltr">{formatBytes(p.displaySize, 2, locale)}</span>
+          </div>
+        </div>
+      </div>
+      <div className="px-3 pb-3 flex items-center justify-end gap-1">
+        <RowActions item={item} t={t} canDownload={p.canDownload} withTitle={false} onPreview={p.onPreview} onDownload={p.onDownload} onEdit={p.onEdit} onDelete={p.onDelete} />
+      </div>
+    </div>
+  );
+});
+
 export const FilesView: React.FC<FilesViewProps> = (p) => {
   const { t, locale, volumes, activeVolumeId, files, shortcuts } = p;
   const fileInputRef = useRef<HTMLInputElement | null>(null);
@@ -220,11 +459,12 @@ export const FilesView: React.FC<FilesViewProps> = (p) => {
     () => buildBreadcrumbs(files, activeVolumeId, p.currentFolderId),
     [files, activeVolumeId, p.currentFolderId]
   );
+  // 路径一次建表：行内查表代替逐行回溯父链的 getItemFullPath
+  const pathById = useMemo(() => buildPathById(files), [files]);
   const currentDirPath = useMemo(() => {
     if (!p.currentFolderId) return '/';
-    const item = files.find((f) => f.id === p.currentFolderId);
-    return item ? getItemFullPath(files, item) : '/';
-  }, [files, p.currentFolderId]);
+    return pathById.get(p.currentFolderId) ?? '/';
+  }, [pathById, p.currentFolderId]);
 
   const visibleItems = useMemo(
     () =>
@@ -244,14 +484,8 @@ export const FilesView: React.FC<FilesViewProps> = (p) => {
     [visibleItems, safePage, pageSize]
   );
 
-  // 目录大小按当前页算一次并缓存：逐行调用 computeDirectoryStats 会退化成 O(行数 × 全量)
-  const directorySizes = useMemo(() => {
-    const out = new Map<string, number>();
-    for (const item of pageItems) {
-      if (item.isDir) out.set(item.id, computeDirectoryStats(files, item.volumeId, item.id).totalBytes);
-    }
-    return out;
-  }, [pageItems, files]);
+  // 目录大小单遍线性汇总并缓存：逐行调用 computeDirectoryStats 会退化成 O(行数 × 全量)
+  const directorySizes = useMemo(() => computeDirectorySizes(files), [files]);
 
   const springStyle = useInterruptibleViewSpring(
     `${activeVolumeId}-${p.currentFolderId ?? 'root'}-${viewMode}-${safePage}`
@@ -259,17 +493,20 @@ export const FilesView: React.FC<FilesViewProps> = (p) => {
 
   const allPageSelected = pageItems.length > 0 && pageItems.every((i) => selectedIds.has(i.id));
   const somePageSelected = pageItems.some((i) => selectedIds.has(i.id));
-  const clearSelection = () => {
+  const clearSelection = useCallback(() => {
     setSelectedIds(new Set());
     setCursorId(null);
-  };
-  const toggleSelectOne = (id: string) =>
-    setSelectedIds((prev) => {
-      const next = new Set(prev);
-      if (next.has(id)) next.delete(id);
-      else next.add(id);
-      return next;
-    });
+  }, []);
+  const toggleSelectOne = useCallback(
+    (id: string) =>
+      setSelectedIds((prev) => {
+        const next = new Set(prev);
+        if (next.has(id)) next.delete(id);
+        else next.add(id);
+        return next;
+      }),
+    []
+  );
   const toggleSelectPage = () => {
     const ids = pageItems.map((i) => i.id);
     setSelectedIds((prev) => {
@@ -280,13 +517,16 @@ export const FilesView: React.FC<FilesViewProps> = (p) => {
     });
   };
 
-  const openFolder = (folderId: string | null) =>
-    runViewTransition(() => {
-      p.onNavigateFolder(folderId);
-      clearSelection();
-      setCurrentPage(1);
-      setSearchQuery('');
-    });
+  const openFolder = useCallback(
+    (folderId: string | null) =>
+      runViewTransition(() => {
+        p.onNavigateFolder(folderId);
+        clearSelection();
+        setCurrentPage(1);
+        setSearchQuery('');
+      }),
+    [p.onNavigateFolder, clearSelection]
+  );
   const upOneLevel = () => {
     if (!p.currentFolderId) return;
     openFolder(files.find((f) => f.id === p.currentFolderId)?.parentId ?? null);
@@ -347,33 +587,49 @@ export const FilesView: React.FC<FilesViewProps> = (p) => {
       })
       .catch(() => p.onNotifyError(t.files.dropReadFailed));
   };
-  const onDragStartItem = (e: React.DragEvent, item: FileItem) => {
-    const ids = selectedIds.has(item.id) ? Array.from(selectedIds) : [item.id];
-    e.dataTransfer.setData(DRAG_MIME, JSON.stringify(ids));
-    e.dataTransfer.effectAllowed = 'move';
-  };
-  const onFolderDragOver = (e: React.DragEvent, folderId: string) => {
+  const onDragStartItem = useCallback(
+    (e: React.DragEvent, item: FileItem) => {
+      const ids = selectedIds.has(item.id) ? Array.from(selectedIds) : [item.id];
+      e.dataTransfer.setData(DRAG_MIME, JSON.stringify(ids));
+      e.dataTransfer.effectAllowed = 'move';
+    },
+    [selectedIds]
+  );
+  const onFolderDragOver = useCallback((e: React.DragEvent, folderId: string) => {
     if (!e.dataTransfer.types.includes(DRAG_MIME)) return;
     e.preventDefault();
     e.stopPropagation();
     e.dataTransfer.dropEffect = 'move';
     setDropTargetId(folderId);
-  };
-  const onFolderDrop = (e: React.DragEvent, folderId: string | null) => {
-    if (!e.dataTransfer.types.includes(DRAG_MIME)) return;
-    e.preventDefault();
-    e.stopPropagation();
-    setDropTargetId(null);
-    let ids: string[] = [];
-    try {
-      ids = JSON.parse(e.dataTransfer.getData(DRAG_MIME)) as string[];
-    } catch {
-      return;
-    }
-    if (ids.length > 0 && (!folderId || canMoveItemsToFolder(files, ids, folderId))) {
-      p.onMoveItems(ids, folderId);
-    }
-  };
+  }, []);
+  const onFolderDragLeave = useCallback(() => setDropTargetId(null), []);
+  const onFolderDrop = useCallback(
+    (e: React.DragEvent, folderId: string | null) => {
+      if (!e.dataTransfer.types.includes(DRAG_MIME)) return;
+      e.preventDefault();
+      e.stopPropagation();
+      setDropTargetId(null);
+      let ids: string[] = [];
+      try {
+        ids = JSON.parse(e.dataTransfer.getData(DRAG_MIME)) as string[];
+      } catch {
+        return;
+      }
+      if (ids.length > 0 && (!folderId || canMoveItemsToFolder(files, ids, folderId))) {
+        p.onMoveItems(ids, folderId);
+      }
+    },
+    [files, p.onMoveItems]
+  );
+  const handleCursor = useCallback((id: string) => setCursorId(id), []);
+  const handleNameAction = useCallback(
+    (item: FileItem) => {
+      if (item.isDir) openFolder(item.id);
+      else p.onPreviewFile(item);
+    },
+    [openFolder, p.onPreviewFile]
+  );
+  const handleDeleteRow = useCallback((id: string) => setDeleteIds([id]), []);
 
   // 列表键盘操作：↑↓ 移动、全选、勾选、打开、改名、删除
   const onListKeyDown = (e: React.KeyboardEvent) => {
@@ -431,11 +687,11 @@ export const FilesView: React.FC<FilesViewProps> = (p) => {
     p.onCreateFolder(activeVolumeId, p.currentFolderId, name);
     setNewFolder(null);
   };
-  const openEdit = (item: FileItem) => {
+  const openEdit = useCallback((item: FileItem) => {
     setEditingItem(item);
     setEditName(item.name);
     setEditTarget(item.parentId);
-  };
+  }, []);
   const submitRename = (e: React.FormEvent) => {
     e.preventDefault();
     if (!editingItem) return;
@@ -484,77 +740,12 @@ export const FilesView: React.FC<FilesViewProps> = (p) => {
     }));
 
   const ariaKeyShortcuts = SHORTCUT_ACTIONS.map((a) => shortcuts[a].replace(/^Ctrl\+/, 'Control+')).join(' ');
-  const categoryLabel = (cat: FileCategory, isDir: boolean) => (isDir ? t.files.dirBadge : t.categories[cat] || cat);
   const crumbClass = (active: boolean, dropping: boolean) =>
     `h-8 px-2.5 rounded-md text-xs font-mono truncate max-w-[160px] transition-colors cursor-pointer ${dropping ? 'drop-target ' : ''}${
       active
         ? 'font-semibold text-blue-600 dark:text-blue-400 bg-blue-500/10'
         : 'text-zinc-600 dark:text-zinc-400 hover:text-zinc-950 dark:hover:text-white'
     }`;
-  const rowActions = (item: FileItem, withTitle: boolean) => {
-    const title = (text: string) => (withTitle ? text : undefined);
-    return (
-      <>
-        {!item.isDir && (
-          <>
-            <Button type="button" variant="ghost" size="icon" onClick={() => p.onPreviewFile(item)} aria-label={`${t.files.actionPreview} ${item.name}`} title={title(t.files.actionPreview)}>
-              <Eye className="w-3.5 h-3.5" />
-            </Button>
-            {p.canDownload && (
-              <Button type="button" variant="ghost" size="icon" onClick={() => p.onDownloadFile(item)} aria-label={`${t.files.actionDownload} ${item.name}`} title={title(t.files.actionDownload)}>
-                <Download className="w-3.5 h-3.5" />
-              </Button>
-            )}
-          </>
-        )}
-        <Button type="button" variant="ghost" size="icon" onClick={() => openEdit(item)} aria-label={`${t.files.actionRenameMove} ${item.name}`} title={title(t.files.actionRenameMove)}>
-          <Pencil className="w-3.5 h-3.5" />
-        </Button>
-        <Button type="button" variant="ghost" size="icon" onClick={() => setDeleteIds([item.id])} aria-label={`${t.files.actionDelete} ${item.name}`} title={title(t.files.actionDelete)} className="hover:text-red-600 dark:hover:text-red-400">
-          <Trash2 className="w-3.5 h-3.5" />
-        </Button>
-      </>
-    );
-  };
-  const highlight = (text: string) => {
-    const needle = searchTerm.trim().toLowerCase();
-    if (!needle) return <>{text}</>;
-    const lower = text.toLowerCase();
-    const out: React.ReactNode[] = [];
-    let from = 0;
-    for (;;) {
-      const at = lower.indexOf(needle, from);
-      if (at < 0) {
-        if (from < text.length) out.push(text.slice(from));
-        break;
-      }
-      if (at > from) out.push(text.slice(from, at));
-      out.push(
-        <mark className="hit" key={at}>
-          {text.slice(at, at + needle.length)}
-        </mark>
-      );
-      from = at + needle.length;
-    }
-    return <>{out}</>;
-  };
-  const nameButton = (item: FileItem) => (
-    <button
-      type="button"
-      dir="ltr"
-      onClick={() => (item.isDir ? openFolder(item.id) : p.onPreviewFile(item))}
-      className="text-start text-sm font-medium text-zinc-900 dark:text-zinc-100 hover:text-blue-600 dark:hover:text-blue-400 truncate block w-full cursor-pointer"
-    >
-      {highlight(item.name)}
-    </button>
-  );
-  const categoryVisual = (item: FileItem, size: 'sm' | 'lg') =>
-    item.category === 'image' || item.category === 'video' ? (
-      <FileThumb name={item.name} category={item.category} thumbnailUrl={item.thumbnailUrl} size={size === 'lg' ? 'lg' : undefined} />
-    ) : (
-      <RichFileTypeEmblem category={item.category} size={size} />
-    );
-
   return (
     <div
       className="stagger space-y-4"
@@ -808,51 +999,32 @@ export const FilesView: React.FC<FilesViewProps> = (p) => {
             aria-label={t.files.colName}
             className="stagger p-4 grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4 will-change-transform outline-none focus-visible:ring-2 focus-visible:ring-blue-500/40 rounded-lg"
           >
-            {pageItems.map((item) => {
-              const isSelected = selectedIds.has(item.id);
-              const displaySize = item.isDir ? (directorySizes.get(item.id) ?? 0) : item.size;
-              return (
-                <div
-                  key={item.id}
-                  data-file-id={item.id}
-                  draggable
-                  onDragStart={(e) => onDragStartItem(e, item)}
-                  onDragOver={item.isDir ? (e) => onFolderDragOver(e, item.id) : undefined}
-                  onDragLeave={item.isDir ? () => setDropTargetId(null) : undefined}
-                  onDrop={item.isDir ? (e) => onFolderDrop(e, item.id) : undefined}
-                  onMouseDown={() => setCursorId(item.id)}
-                  className={`rounded-xl border border-zinc-200/80 dark:border-zinc-800/80 bg-zinc-50/40 dark:bg-zinc-900/40 overflow-hidden flex flex-col justify-between transition-all ${
-                    isSelected ? 'ring-2 ring-blue-500' : ''
-                  } ${item.isDir && dropTargetId === item.id ? 'drop-target' : ''} ${
-                    cursorId === item.id ? 'ring-2 ring-[#007AFF]/70 dark:ring-[#0A84FF]/70' : ''
-                  }`}
-                >
-                  <div>
-                    <div className="relative h-32 bg-zinc-900/5 dark:bg-black/40 flex items-center justify-center overflow-hidden border-b border-zinc-200/60 dark:border-zinc-800/60">
-                      {categoryVisual(item, 'lg')}
-                      <label className="absolute top-2 start-2 w-8 h-8 inline-flex items-center justify-center cursor-pointer">
-                        <input
-                          type="checkbox"
-                          aria-label={interpolate(t.a11y.selectItem, { name: item.name }, locale)}
-                          checked={isSelected}
-                          onChange={() => toggleSelectOne(item.id)}
-                          className="w-4 h-4 rounded border-zinc-300 text-blue-600 focus:ring-blue-500 cursor-pointer"
-                        />
-                      </label>
-                    </div>
-                    <div className="p-3.5">
-                      {nameButton(item)}
-                      <div className="flex items-center gap-1.5 text-xs tabular-nums text-zinc-500 dark:text-zinc-400 mt-1">
-                        <span>{categoryLabel(item.category, item.isDir)}</span>
-                        <span aria-hidden="true">·</span>
-                        <span dir="ltr">{formatBytes(displaySize, 2, locale)}</span>
-                      </div>
-                    </div>
-                  </div>
-                  <div className="px-3 pb-3 flex items-center justify-end gap-1">{rowActions(item, false)}</div>
-                </div>
-              );
-            })}
+            {pageItems.map((item) => (
+              <FileCard
+                key={item.id}
+                item={item}
+                t={t}
+                locale={locale}
+                isSelected={selectedIds.has(item.id)}
+                isCursor={cursorId === item.id}
+                isDropTarget={dropTargetId === item.id}
+                displaySize={item.isDir ? (directorySizes.get(item.id) ?? 0) : item.size}
+                searchTerm={searchTerm}
+                canDownload={p.canDownload}
+                selectLabel={interpolate(t.a11y.selectItem, { name: item.name }, locale)}
+                onToggleSelect={toggleSelectOne}
+                onCursor={handleCursor}
+                onNameAction={handleNameAction}
+                onPreview={p.onPreviewFile}
+                onDownload={p.onDownloadFile}
+                onEdit={openEdit}
+                onDelete={handleDeleteRow}
+                onDragStart={onDragStartItem}
+                onFolderDragOver={onFolderDragOver}
+                onFolderDragLeave={onFolderDragLeave}
+                onFolderDrop={onFolderDrop}
+              />
+            ))}
           </motion.div>
         ) : (
           <motion.div
@@ -886,63 +1058,35 @@ export const FilesView: React.FC<FilesViewProps> = (p) => {
               <div className="col-span-3 text-end">{t.files.colActions}</div>
             </div>
             <div className="stagger divide-y divide-zinc-200/70 dark:divide-zinc-800/70">
-              {pageItems.map((item) => {
-                const isSelected = selectedIds.has(item.id);
-                const displaySize = item.isDir ? (directorySizes.get(item.id) ?? 0) : item.size;
-                return (
-                  <div
-                    key={item.id}
-                    data-file-id={item.id}
-                    draggable
-                    onDragStart={(e) => onDragStartItem(e, item)}
-                    onDragOver={item.isDir ? (e) => onFolderDragOver(e, item.id) : undefined}
-                    onDragLeave={item.isDir ? () => setDropTargetId(null) : undefined}
-                    onDrop={item.isDir ? (e) => onFolderDrop(e, item.id) : undefined}
-                    onMouseDown={() => setCursorId(item.id)}
-                    className={`p-3 md:px-4 md:py-2.5 flex flex-col md:grid md:grid-cols-12 md:items-center gap-2.5 transition-colors ${
-                      isSelected ? 'bg-blue-500/[0.06] dark:bg-blue-500/[0.09]' : 'hover:bg-zinc-50/80 dark:hover:bg-white/[0.02]'
-                    } ${item.isDir && dropTargetId === item.id ? 'drop-target' : ''} ${
-                      cursorId === item.id ? 'ring-2 ring-inset ring-[#007AFF]/70 dark:ring-[#0A84FF]/70' : ''
-                    } ${pageItems.length > 120 ? 'row-cv' : ''}`}
-                  >
-                    <div className="md:col-span-5 flex items-center gap-3 min-w-0">
-                      <label className="w-6 h-6 inline-flex items-center justify-center shrink-0 cursor-pointer">
-                        <input
-                          type="checkbox"
-                          aria-label={interpolate(t.a11y.selectItem, { name: item.name }, locale)}
-                          checked={isSelected}
-                          onChange={() => toggleSelectOne(item.id)}
-                          className="w-4 h-4 rounded border-zinc-300 text-blue-600 focus:ring-blue-500 cursor-pointer"
-                        />
-                      </label>
-                      {categoryVisual(item, 'sm')}
-                      <div className="min-w-0 flex-1">
-                        {nameButton(item)}
-                        <div className="flex flex-wrap items-center gap-1.5 text-xs tabular-nums text-zinc-500 dark:text-zinc-400 mt-0.5">
-                          <span>{categoryLabel(item.category, item.isDir)}</span>
-                          {searchTerm.trim() && (
-                            <>
-                              <span aria-hidden="true">·</span>
-                              <span dir="ltr" className="truncate max-w-[180px] font-mono">{getItemFullPath(files, item)}</span>
-                            </>
-                          )}
-                          <span className="md:hidden" aria-hidden="true">·</span>
-                          <span dir="ltr" className="md:hidden">{formatBytes(displaySize, 2, locale)}</span>
-                          <span className="md:hidden" aria-hidden="true">·</span>
-                          <span className="md:hidden">{formatDateTime(item.updatedAt, locale)}</span>
-                        </div>
-                      </div>
-                    </div>
-                    <div dir="ltr" className="hidden md:block md:col-span-2 text-end pe-4 font-mono tabular-nums text-xs text-zinc-700 dark:text-zinc-300">
-                      {formatBytes(displaySize, 2, locale)}
-                    </div>
-                    <div className="hidden md:block md:col-span-2 text-end pe-4 font-mono tabular-nums text-xs text-zinc-500 dark:text-zinc-400">
-                      {formatDateTime(item.updatedAt, locale)}
-                    </div>
-                    <div className="md:col-span-3 flex items-center justify-end gap-1">{rowActions(item, true)}</div>
-                  </div>
-                );
-              })}
+              {pageItems.map((item) => (
+                <FileRow
+                  key={item.id}
+                  item={item}
+                  t={t}
+                  locale={locale}
+                  isSelected={selectedIds.has(item.id)}
+                  isCursor={cursorId === item.id}
+                  isDropTarget={dropTargetId === item.id}
+                  showRowCv={pageItems.length > 120}
+                  displaySize={item.isDir ? (directorySizes.get(item.id) ?? 0) : item.size}
+                  fullPath={pathById.get(item.id)}
+                  showFullPath={searchTerm.trim().length > 0}
+                  searchTerm={searchTerm}
+                  canDownload={p.canDownload}
+                  selectLabel={interpolate(t.a11y.selectItem, { name: item.name }, locale)}
+                  onToggleSelect={toggleSelectOne}
+                  onCursor={handleCursor}
+                  onNameAction={handleNameAction}
+                  onPreview={p.onPreviewFile}
+                  onDownload={p.onDownloadFile}
+                  onEdit={openEdit}
+                  onDelete={handleDeleteRow}
+                  onDragStart={onDragStartItem}
+                  onFolderDragOver={onFolderDragOver}
+                  onFolderDragLeave={onFolderDragLeave}
+                  onFolderDrop={onFolderDrop}
+                />
+              ))}
             </div>
           </motion.div>
         )}

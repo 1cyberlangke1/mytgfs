@@ -256,7 +256,7 @@ export interface UploadResume {
 // 输入：会话 id、起始 offset、Blob 分片、总字节数
 // 输出：服务端确认的下一个 offset
 // 预期：直接发 Blob，不先转 ArrayBuffer——WebView2 对 TypedArray/ArrayBuffer
-//       请求体会整块拷贝并阻塞（Wails #6530），Blob 走流式引用无此拷贝喵
+//       请求体会整块拷贝并阻塞（Wails #6530），Blob 走流式引用无此拷贝
 function putChunk(
   id: string,
   offset: number,
@@ -336,7 +336,7 @@ export async function uploadFile(
   try {
     while (offset < file.size) {
       const end = Math.min(offset + UPLOAD_CHUNK, file.size);
-      // 直接发 File.slice 的 Blob：不再 arrayBuffer() 整块拷贝一份 4 MiB 副本喵
+      // 直接发 File.slice 的 Blob：不再 arrayBuffer() 整块拷贝一份 4 MiB 副本
       const chunk = file.slice(offset, end);
       offset = await putChunk(session.id, offset, chunk, file.size, onProgress, signal);
     }

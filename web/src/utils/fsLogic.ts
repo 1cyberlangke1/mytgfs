@@ -165,6 +165,184 @@ export function computeDirectoryStats(
 }
 
 /**
+ * computeDirectorySizes 一次汇总每个目录的子树文件总字节数。
+ *
+ * 输入：全部条目；vol 可选，传入时只统计该卷目录。
+ * 输出：目录 id 到其全部后代文件字节数之和的 Map；空目录为 0，非目录不入表。
+ * 预期：与 computeDirectoryStats(files, vol, dirId).totalBytes 逐目录一致；
+ *       父子环只按断环边计一次，不死循环；单遍建表 + 后序传播，整体线性。
+ */
+export function computeDirectorySizes(allFiles: FileItem[], vol?: string): Map<string, number> {
+  const byId = new Map<string, FileItem>();
+  for (const item of allFiles) {
+    if (vol !== undefined && item.volumeId !== vol) continue;
+    byId.set(item.id, item);
+  }
+
+  const children = new Map<string, FileItem[]>();
+  const roots: FileItem[] = [];
+  for (const item of byId.values()) {
+    const parent = item.parentId ? byId.get(item.parentId) : undefined;
+    if (parent && parent.volumeId === item.volumeId) {
+      const list = children.get(parent.id);
+      if (list) list.push(item);
+      else children.set(parent.id, [item]);
+    } else {
+      roots.push(item);
+    }
+  }
+
+  // subtree 先存自身字节（文件为 size、目录为 0），后序传播时累加到目录父级；
+  // 父级不是目录时不上传，与 computeDirectoryStats 只沿目录下钻的语义一致。
+  const subtree = new Map<string, number>();
+  for (const item of byId.values()) subtree.set(item.id, item.isDir ? 0 : item.size);
+
+  const VISITING = 1;
+  const DONE = 2;
+  const state = new Map<string, number>();
+  const broken = new Set<string>();
+  const order: FileItem[] = [];
+
+  const visit = (start: FileItem): void => {
+    const stack: { item: FileItem; index: number }[] = [{ item: start, index: 0 }];
+    state.set(start.id, VISITING);
+    while (stack.length > 0) {
+      const frame = stack[stack.length - 1]!;
+      const kids = children.get(frame.item.id) ?? [];
+      if (frame.index < kids.length) {
+        const child = kids[frame.index++]!;
+        const s = state.get(child.id) ?? 0;
+        if (s === DONE) continue;
+        if (s === VISITING) {
+          broken.add(child.id);
+          continue;
+        }
+        state.set(child.id, VISITING);
+        stack.push({ item: child, index: 0 });
+      } else {
+        state.set(frame.item.id, DONE);
+        order.push(frame.item);
+        stack.pop();
+      }
+    }
+  };
+
+  for (const root of roots) {
+    if ((state.get(root.id) ?? 0) !== DONE) visit(root);
+  }
+  // 环上节点没有根入口：逐个补访未完成节点，断环边保证终止。
+  for (const item of byId.values()) {
+    if ((state.get(item.id) ?? 0) !== DONE) visit(item);
+  }
+
+  // order 是后序（子先父后）：逐个把已汇总的子树字节加到目录父级即可。
+  for (let i = 0; i < order.length; i += 1) {
+    const item = order[i]!;
+    if (broken.has(item.id)) continue;
+    const parent = item.parentId ? byId.get(item.parentId) : undefined;
+    if (parent && parent.isDir && parent.volumeId === item.volumeId) {
+      subtree.set(parent.id, (subtree.get(parent.id) ?? 0) + (subtree.get(item.id) ?? 0));
+    }
+  }
+
+  const out = new Map<string, number>();
+  for (const item of byId.values()) {
+    if (item.isDir) out.set(item.id, subtree.get(item.id) ?? 0);
+  }
+  return out;
+}
+
+/**
+ * buildPathById 一次构建 id 到完整路径的映射。
+ *
+ * 输入：全部条目（任意顺序）。
+ * 输出：每个条目 id 的完整路径，与逐个调用 getItemFullPath 结果完全一致。
+ * 预期：无环时目录路径记忆化复用、每个目录只展开一次；父子环或通向环的
+ *       条目走与 getItemFullPath 相同的断环直算，环外节点仍可复用记忆。
+ */
+export function buildPathById(allFiles: FileItem[]): Map<string, string> {
+  const byId = new Map<string, FileItem>();
+  for (const item of allFiles) byId.set(item.id, item);
+
+  const keyOf = (item: FileItem): string => `${item.volumeId}\u0000${item.id}`;
+  const dirPathMemo = new Map<string, string>();
+  const tainted = new Set<string>();
+  const result = new Map<string, string>();
+
+  // 与 getItemFullPath 相同的祖先链直算：仅同卷目录参与，visited 断环。
+  const directPath = (item: FileItem): string => {
+    const crumbs: FileItem[] = [];
+    let cursor: string | null = item.parentId;
+    const visited = new Set<string>();
+    while (cursor && !visited.has(cursor)) {
+      visited.add(cursor);
+      const folder = byId.get(cursor);
+      if (!folder || !folder.isDir || folder.volumeId !== item.volumeId) break;
+      crumbs.unshift(folder);
+      cursor = folder.parentId;
+    }
+    const prefix = crumbs.map((c) => c.name).join('/');
+    return prefix ? `/${prefix}/${item.name}` : `/${item.name}`;
+  };
+
+  for (const item of allFiles) {
+    const key = keyOf(item);
+    if (item.isDir) {
+      const memo = dirPathMemo.get(key);
+      if (memo !== undefined) {
+        result.set(item.id, memo);
+        continue;
+      }
+    }
+
+    const up: FileItem[] = [];
+    const visited = new Set<string>();
+    let cursor: string | null = item.parentId;
+    let base = '';
+    let hitCycle = false;
+    while (cursor) {
+      if (visited.has(cursor)) {
+        hitCycle = true;
+        break;
+      }
+      visited.add(cursor);
+      const anc = byId.get(cursor);
+      if (!anc || !anc.isDir || anc.volumeId !== item.volumeId) break;
+      const ancKey = keyOf(anc);
+      if (tainted.has(ancKey)) {
+        hitCycle = true;
+        break;
+      }
+      const memo = dirPathMemo.get(ancKey);
+      if (memo !== undefined) {
+        base = memo;
+        break;
+      }
+      up.push(anc);
+      cursor = anc.parentId;
+    }
+
+    let path: string;
+    if (hitCycle) {
+      path = directPath(item);
+      if (item.isDir) tainted.add(key);
+      for (const anc of up) tainted.add(keyOf(anc));
+    } else {
+      let prefix = base;
+      for (let i = up.length - 1; i >= 0; i -= 1) {
+        const anc = up[i]!;
+        prefix = prefix ? `${prefix}/${anc.name}` : `/${anc.name}`;
+        dirPathMemo.set(keyOf(anc), prefix);
+      }
+      path = prefix ? `${prefix}/${item.name}` : `/${item.name}`;
+      if (item.isDir) dirPathMemo.set(key, path);
+    }
+    result.set(item.id, path);
+  }
+  return result;
+}
+
+/**
  * Returns all descendant IDs (including the target IDs themselves) for recursive deletion.
  */
 export function collectRecursiveDeleteIds(allFiles: FileItem[], targetIds: string[]): Set<string> {
@@ -208,14 +386,8 @@ export function sortFileItems(
 ): FileItem[] {
   const dirSizeCache = new Map<string, number>();
   if (field === 'size' && allFilesForDirSizes) {
-    for (const item of items) {
-      if (item.isDir) {
-        dirSizeCache.set(
-          item.id,
-          computeDirectoryStats(allFilesForDirSizes, item.volumeId, item.id).totalBytes
-        );
-      }
-    }
+    // 一次线性汇总全部目录子树字节，逐目录调 computeDirectoryStats 会退化成 O(目录数 × 全量)
+    for (const [id, bytes] of computeDirectorySizes(allFilesForDirSizes)) dirSizeCache.set(id, bytes);
   }
 
   const collatorLocale = locale ? getLocaleMeta(locale).collatorLocale : undefined;
