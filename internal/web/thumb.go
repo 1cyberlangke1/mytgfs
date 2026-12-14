@@ -46,6 +46,10 @@ const (
 	// 不设上限等于允许一张图把进程内存打满；Android 端内存更紧，降至 16M 像素
 	thumbMaxPixelsDesktop = 40_000_000
 	thumbMaxPixelsAndroid = 16_000_000
+	// thumbMaxPixelsLocalDesktop / Android 是本地已落盘图片（上传临时文件或下载成品）的像素上限：
+	// 覆盖 8K（7680x4320 ≈ 33.2M 像素）的同时仍拦截极端像素炸弹
+	thumbMaxPixelsLocalDesktop = 100_000_000
+	thumbMaxPixelsLocalAndroid = 40_000_000
 	// thumbWorkers 是同时解码的图片数上限：并发太高时多张大图叠加同样会顶爆内存
 	thumbWorkersDesktop = 2
 	thumbWorkersAndroid = 1
@@ -57,6 +61,12 @@ var (
 			return thumbMaxPixelsAndroid
 		}
 		return thumbMaxPixelsDesktop
+	}()
+	thumbMaxPixelsLocal = func() int64 {
+		if runtime.GOOS == "android" {
+			return thumbMaxPixelsLocalAndroid
+		}
+		return thumbMaxPixelsLocalDesktop
 	}()
 	thumbWorkers = func() int {
 		if runtime.GOOS == "android" {
@@ -241,7 +251,8 @@ func (c *thumbCache) save(vol, p, key string, data []byte) {
 // 输入：vol 卷名；path 卷内路径
 // 输出：image/jpeg；命中 If-None-Match 时 304
 // 预期：
-//   - 非图片扩展名或超过大小上限返回 415，前端回落到图标
+//   - 非图片扩展名或无可用远端缩略图且超过大小上限返回 415，前端回落到图标
+//   - 若存在可用 Telegram 缩略图回源能力则优先尝试，失败或无缩略图时无缝回退原图缩放
 //   - 响应头带 ETag 与长缓存，同一张图浏览器只取一次
 func handleFileThumb(api *filesAPI) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
@@ -269,11 +280,6 @@ func handleFileThumb(api *filesAPI) http.HandlerFunc {
 			http.Error(w, i18n.T("err.http_not_found"), http.StatusNotFound)
 			return
 		}
-		if e.Size > thumbMaxSource {
-			http.Error(w, i18n.T("err.http_too_large"), http.StatusUnsupportedMediaType)
-			return
-		}
-
 		key := thumbKey(vol, p, e)
 		w.Header().Set("ETag", `"`+key+`"`)
 		w.Header().Set("Cache-Control", "private, max-age=604800")
@@ -288,8 +294,16 @@ func handleFileThumb(api *filesAPI) http.HandlerFunc {
 		}
 
 		// 命中磁盘缓存直接返回；未命中时同一张图只生成一次，
-		// 其它请求等这一次结果，不同图片之间互不阻塞
+		// 优先尝试 Telegram 缩略图回源，无可用缩略图时无缝回退原图缩放
 		b := api.thumbs.obtain(r.Context(), vol, p, key, func(ctx context.Context) []byte {
+			if api.remoteThumb != nil {
+				if data, _, terr := api.remoteThumb(ctx, vol, p); terr == nil && len(data) > 0 {
+					return data
+				}
+			}
+			if e.Size > thumbMaxSource {
+				return nil
+			}
 			return generateThumb(ctx, m, p, thumbMaxSide)
 		})
 		if b == nil {
@@ -336,6 +350,61 @@ func generateThumb(ctx context.Context, m fm.Files, p string, side int) []byte {
 		return nil
 	}
 	return buf.Bytes()
+}
+
+// generateLocal 在并发信号量保护下从本地文件生成轻量 JPEG 缩略图。
+//
+// 输入：localPath 本地图片路径；side 最长边像素
+// 输出：JPEG 字节；解码失败或超过本地像素上限返回 nil
+// 预期：不受远端预览 thumbMaxSource（16 MiB）限制，用于上传预热与下载后本地补全
+func (c *thumbCache) generateLocal(localPath string, side int) []byte {
+	if c != nil && c.sem != nil {
+		c.sem <- struct{}{}
+		defer func() { <-c.sem }()
+	}
+	return generateLocalThumb(localPath, side)
+}
+
+// generateLocalThumb 从本地已落盘图片文件解码并缩放成轻量 JPEG 缩略图。
+//
+// 输入：localPath 本地文件路径；side 最长边像素
+// 输出：JPEG 字节（尽量控制在 thumbMaxBytes 内）；非图片、像素超限或解码失败返回 nil
+func generateLocalThumb(localPath string, side int) []byte {
+	f, err := os.Open(localPath)
+	if err != nil {
+		return nil
+	}
+	defer f.Close()
+	cfg, _, cerr := image.DecodeConfig(f)
+	if cerr != nil || cfg.Width <= 0 || cfg.Height <= 0 {
+		return nil
+	}
+	if int64(cfg.Width)*int64(cfg.Height) > thumbMaxPixelsLocal {
+		return nil
+	}
+	if _, serr := f.Seek(0, io.SeekStart); serr != nil {
+		return nil
+	}
+	src, _, derr := image.Decode(f)
+	if derr != nil {
+		return nil
+	}
+	dst := scaleThumb(src, side)
+	var buf bytes.Buffer
+	for _, q := range []int{80, 62, 45} {
+		buf.Reset()
+		if err := jpeg.Encode(&buf, dst, &jpeg.Options{Quality: q}); err != nil {
+			return nil
+		}
+		if buf.Len() <= thumbMaxBytes {
+			out := make([]byte, buf.Len())
+			copy(out, buf.Bytes())
+			return out
+		}
+	}
+	out := make([]byte, buf.Len())
+	copy(out, buf.Bytes())
+	return out
 }
 
 // scaleThumb 等比缩放到指定最长边。

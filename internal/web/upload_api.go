@@ -43,6 +43,8 @@ import (
 const (
 	uploadMaxSessions = 32
 	uploadIdleTimeout = time.Hour
+	// uploadMaxFileSize 对齐 Telegram 2 GB 单文件上限，不对图片上传设小上限
+	uploadMaxFileSize int64 = 2 << 30
 )
 
 // uploadSession 是一次分片上传的状态。
@@ -73,6 +75,7 @@ type uploadAPI struct {
 	manager        func(volume string) (fm.Files, bool)
 	tmpDir         string
 	allowHostPaths bool
+	thumbs         *thumbCache
 	mu             sync.Mutex
 	sess           map[string]*uploadSession
 }
@@ -120,6 +123,10 @@ func (u *uploadAPI) handleInit(w http.ResponseWriter, r *http.Request) {
 	}
 	if req.Size <= 0 {
 		replyJSONError(w, http.StatusBadRequest, i18n.T("err.upload_empty"))
+		return
+	}
+	if req.Size > uploadMaxFileSize {
+		replyJSONError(w, http.StatusBadRequest, i18n.T("err.upload_too_large"))
 		return
 	}
 	if _, ok := u.manager(req.Vol); !ok {
@@ -192,7 +199,9 @@ func (u *uploadAPI) handleChunk(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	body := http.MaxBytesReader(w, r.Body, remaining)
-	n, cerr := io.Copy(io.MultiWriter(s.file, s.sum), body)
+	bp := getCopyBuf()
+	n, cerr := io.CopyBuffer(io.MultiWriter(s.file, s.sum), body, *bp)
+	putCopyBuf(bp)
 	// 先记已写字节：超限时 MaxBytesReader 已经把磁盘填到声明大小，
 	// 不记下来会让下一段的 offset 校验对着错误的进度比
 	s.done += n

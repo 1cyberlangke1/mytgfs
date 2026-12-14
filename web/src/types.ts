@@ -76,11 +76,19 @@ export interface AppSettingDef {
   options?: string[];
 }
 
+export type SettingValue = string | boolean;
+
 export interface AppSettings {
   /** 服务端 config.Schema() 返回的可编辑键，面板据此动态渲染 */
   schema: AppSettingDef[];
   /** 服务端返回的真实生效值（配置值或运行时默认值），键为 section.key */
   values: Record<string, string>;
+  /** 全平台上传/下载完成通知，默认 false */
+  notify_transfer_complete?: boolean;
+  /** 移动端通知栏实时传输进度，默认 false */
+  notify_android_progress?: boolean;
+  /** 下载时自动补全缺失缩略图，默认 true */
+  backfill_thumb_on_download?: boolean;
 }
 
 export interface DownloadItem {

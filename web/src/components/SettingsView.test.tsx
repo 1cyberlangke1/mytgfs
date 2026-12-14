@@ -1,10 +1,10 @@
 // @vitest-environment jsdom
 //
-// SettingsView 的组件测试：默认值、按卡保存、超范围拒绝、快捷键录制与冲突。
+// SettingsView 的组件测试：默认值、按卡保存、超范围拒绝、快捷键录制与冲突、缩略图补全开关与响应式保护类。
 //
 // 输入：假的 schema/values 与 vi.fn() 回调
 // 输出：断言渲染值、提交的 payload（只含改动键）、错误提示与快捷键映射
-// 预期：不碰网络；不合法的值不提交；冲突键位拒绝且不覆盖旧动作
+// 预期：不碰网络；不合法的值不提交；冲突键位拒绝且不覆盖旧动作；缩略图补全默认开启
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 
@@ -22,7 +22,10 @@ const schema: AppSettingDef[] = [
   { key: 'mount.sync_seconds', kind: 'int', min: 0, max: 86400 },
   { key: 'mount.download_parallel', kind: 'int', min: 1, max: 16 },
   { key: 'downloads.dir', kind: 'string' },
+  { key: 'downloads.backfill_thumb_on_download', kind: 'bool' },
   { key: 'log.level', kind: 'string', options: ['error', 'info', 'debug'] },
+  { key: 'notify.notify_transfer_complete', kind: 'bool' },
+  { key: 'notify.notify_android_progress', kind: 'bool' },
 ];
 
 const settings: AppSettings = {
@@ -174,5 +177,82 @@ describe('SettingsView', () => {
 
     fireEvent.click(screen.getByRole('button', { name: t.settings.shortcutResetAll }));
     expect(handlers.onChangeShortcuts).toHaveBeenCalledWith(DEFAULT_SHORTCUTS);
+  });
+
+  it('桌面端通知开关默认关闭且不误显 Android 专属进度开关，点击切换后提交 notify_transfer_complete', async () => {
+    const handlers = renderView({ canNotifyAndroidProgress: false });
+
+    const completeSwitch = screen.getByRole('switch', { name: t.settings.notifyTransferCompleteLabel });
+    expect(completeSwitch.getAttribute('aria-checked')).toBe('false');
+    expect(screen.queryByRole('switch', { name: t.settings.notifyAndroidProgressLabel })).toBeNull();
+
+    fireEvent.click(completeSwitch);
+    await waitFor(() => expect(handlers.onSaveSettings).toHaveBeenCalledWith({ notify_transfer_complete: true }));
+    expect(completeSwitch.getAttribute('aria-checked')).toBe('true');
+
+    fireEvent.click(completeSwitch);
+    await waitFor(() => expect(handlers.onSaveSettings).toHaveBeenCalledWith({ notify_transfer_complete: false }));
+    expect(completeSwitch.getAttribute('aria-checked')).toBe('false');
+  });
+
+  it('Android 端显示两个通知开关且默认关闭，首次开启时请求系统通知权限一次并提交设置', async () => {
+    const requestNotificationPermission = vi.fn();
+    const w = window as unknown as { mytgfsAndroid?: { requestNotificationPermission?: () => void } };
+    w.mytgfsAndroid = { requestNotificationPermission };
+    try {
+      const handlers = renderView({ canNotifyAndroidProgress: true });
+
+      const completeSwitch = screen.getByRole('switch', { name: t.settings.notifyTransferCompleteLabel });
+      const progressSwitch = screen.getByRole('switch', { name: t.settings.notifyAndroidProgressLabel });
+      expect(completeSwitch.getAttribute('aria-checked')).toBe('false');
+      expect(progressSwitch.getAttribute('aria-checked')).toBe('false');
+
+      fireEvent.click(completeSwitch);
+      await waitFor(() => expect(handlers.onSaveSettings).toHaveBeenCalledWith({ notify_transfer_complete: true }));
+      expect(requestNotificationPermission).toHaveBeenCalledTimes(1);
+
+      fireEvent.click(progressSwitch);
+      await waitFor(() => expect(handlers.onSaveSettings).toHaveBeenCalledWith({ notify_android_progress: true }));
+      expect(requestNotificationPermission).toHaveBeenCalledTimes(1);
+
+      fireEvent.click(progressSwitch);
+      await waitFor(() => expect(handlers.onSaveSettings).toHaveBeenCalledWith({ notify_android_progress: false }));
+      expect(requestNotificationPermission).toHaveBeenCalledTimes(1);
+    } finally {
+      delete w.mytgfsAndroid;
+    }
+  });
+
+  it('下载时自动补全缺失缩略图开关默认开启，关闭提交 backfill_thumb_on_download=false，失败回滚并具备响应式保护类', async () => {
+    const handlers = renderView({ canNotifyAndroidProgress: true });
+
+    // schema 中同名的 downloads.backfill_thumb_on_download 不应在通用卡片重复渲染
+    expect(document.getElementById('setting-downloads.backfill_thumb_on_download')).toBeNull();
+
+    const backfillSwitch = screen.getByRole('switch', { name: '下载时自动补全缺失缩略图' });
+    expect(backfillSwitch.getAttribute('aria-checked')).toBe('true');
+
+    // 验证响应式保护类：左侧文字 min-w-0，右侧开关 shrink-0
+    const backfillSwitchWrap = backfillSwitch.parentElement as HTMLElement;
+    expect(backfillSwitchWrap.className).toContain('shrink-0');
+    const backfillRow = backfillSwitchWrap.parentElement as HTMLElement;
+    const backfillTextWrap = backfillRow.firstElementChild as HTMLElement;
+    expect(backfillTextWrap.className).toContain('min-w-0');
+
+    // NotificationsCard 左侧文字容器也具备 min-w-0 防止极窄屏幕溢出
+    const notifySwitch = screen.getByRole('switch', { name: t.settings.notifyTransferCompleteLabel });
+    const notifyRow = notifySwitch.parentElement!.parentElement as HTMLElement;
+    expect((notifyRow.firstElementChild as HTMLElement).className).toContain('min-w-0');
+
+    // 点击关闭提交 backfill_thumb_on_download: false
+    fireEvent.click(backfillSwitch);
+    await waitFor(() => expect(handlers.onSaveSettings).toHaveBeenCalledWith({ backfill_thumb_on_download: false }));
+    expect(backfillSwitch.getAttribute('aria-checked')).toBe('false');
+
+    // 保存失败时回滚状态并提示错误
+    handlers.onSaveSettings.mockRejectedValueOnce(new Error('save failed'));
+    fireEvent.click(backfillSwitch);
+    await waitFor(() => expect(handlers.onNotifyError).toHaveBeenCalledWith('save failed'));
+    expect(backfillSwitch.getAttribute('aria-checked')).toBe('false');
   });
 });

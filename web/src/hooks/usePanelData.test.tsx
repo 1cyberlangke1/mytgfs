@@ -19,6 +19,7 @@ const push = vi.hoisted(() => ({
 }));
 
 vi.mock('../api', () => ({
+  fetchProgress: vi.fn(),
   getState: vi.fn(),
   getSettings: vi.fn(),
   listFiles: vi.fn(),
@@ -34,7 +35,7 @@ vi.mock('../events', () => ({
   ),
 }));
 
-import { getSettings, getState, listFiles } from '../api';
+import { fetchProgress, getSettings, getState, listFiles } from '../api';
 import { usePanelData } from './usePanelData';
 
 const translations = {
@@ -69,7 +70,10 @@ function setHidden(hidden: boolean): void {
   });
 }
 
-function mountPanel(reloadDownloads: Mock) {
+function mountPanel(
+  reloadDownloads: Mock,
+  extra?: { activeTab?: 'overview' | 'files' | 'settings' | 'downloads'; syncDownloadTasks?: Mock }
+) {
   return renderHook(() =>
     usePanelData({
       tRef: { current: translations },
@@ -77,6 +81,8 @@ function mountPanel(reloadDownloads: Mock) {
       setProblem: vi.fn(),
       clearProblem: vi.fn(),
       reloadDownloads,
+      activeTab: extra?.activeTab,
+      syncDownloadTasks: extra?.syncDownloadTasks,
     })
   );
 }
@@ -90,6 +96,12 @@ describe('usePanelData 启动去重与隐藏补拉', () => {
     push.handlers = null;
     push.opts = null;
     (getState as Mock).mockImplementation(async () => connectedState);
+    (fetchProgress as Mock).mockImplementation(async () => ({
+      state_code: 'connected',
+      transfers: [],
+      queue: [],
+      downloadTasks: [],
+    }));
     (listFiles as Mock).mockImplementation(async () => []);
     (getSettings as Mock).mockImplementation(async () => ({ schema: [], values: {}, rawConfigText: '' }));
     reloadDownloads = vi.fn(async () => {});
@@ -241,5 +253,64 @@ describe('usePanelData 启动去重与隐藏补拉', () => {
     expect(getState).toHaveBeenCalledTimes(1);
     expect(listFiles).toHaveBeenCalledTimes(1);
     expect(getSettings).toHaveBeenCalledTimes(1);
+  });
+
+  it('progress 事件调用轻量 fetchProgress 刷新上传与下载任务，纯上传或非下载页时不请求 /api/downloads', async () => {
+    const syncDownloadTasks = vi.fn();
+    const view = mountPanel(reloadDownloads, { activeTab: 'files', syncDownloadTasks });
+    await flush();
+
+    (fetchProgress as Mock).mockImplementation(async () => ({
+      state_code: 'connected',
+      transfers: [],
+      queue: [{ id: 7, volume: 'v1', kind: 'upload', name: 'demo.bin', state: 'running', attempt: 1, done: 512, size: 1024 }],
+      downloadTasks: [{ id: 't1', name: 'a.zip', vol: 'v1', path: '/a.zip', size: 100, done: 40, state: 'running' }],
+    }));
+
+    await act(async () => {
+      push.handlers?.progress?.();
+    });
+    await flush(500);
+    await act(async () => {
+      push.handlers?.progress?.();
+    });
+    await flush(500);
+
+    expect(fetchProgress).toHaveBeenCalledTimes(2);
+    expect(getState).toHaveBeenCalledTimes(1);
+    expect(reloadDownloads).not.toHaveBeenCalled();
+    expect(view.result.current.serverQueue).toHaveLength(1);
+    expect(view.result.current.serverQueue[0]?.fileName).toBe('demo.bin');
+    expect(syncDownloadTasks).toHaveBeenCalledWith([
+      { id: 't1', name: 'a.zip', vol: 'v1', path: '/a.zip', size: 100, done: 40, state: 'running' },
+    ]);
+  });
+
+  it('相同 progress 快照重复推送时保留 serverTransfers 与 serverQueue 旧引用', async () => {
+    const view = mountPanel(reloadDownloads, { activeTab: 'overview' });
+    await flush();
+
+    (fetchProgress as Mock).mockImplementation(async () => ({
+      state_code: 'connected',
+      transfers: [],
+      queue: [{ id: 9, volume: 'v1', kind: 'upload', name: 'same.bin', state: 'running', attempt: 1, done: 200, size: 1000 }],
+      downloadTasks: [],
+    }));
+
+    await act(async () => {
+      push.handlers?.progress?.();
+    });
+    await flush(500);
+    const queueBefore = view.result.current.serverQueue;
+    const transfersBefore = view.result.current.serverTransfers;
+
+    await act(async () => {
+      push.handlers?.progress?.();
+    });
+    await flush(500);
+
+    expect(fetchProgress).toHaveBeenCalledTimes(2);
+    expect(view.result.current.serverQueue).toBe(queueBefore);
+    expect(view.result.current.serverTransfers).toBe(transfersBefore);
   });
 });

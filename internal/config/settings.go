@@ -33,15 +33,18 @@ type setting struct {
 
 // settings 是允许通过命令行修改的键（"section.key" => 描述）。
 var settings = map[string]setting{
-	"web.port":                {"web", "port", kindInt},
-	"downloads.dir":           {"downloads", "dir", kindString},
-	"mount.sync_seconds":      {"mount", "sync_seconds", kindInt},
-	"mount.auto_sync":         {"mount", "auto_sync", kindBool},
-	"mount.download_parallel": {"mount", "download_parallel", kindInt},
-	"mount.read_chunk_mb":     {"mount", "read_chunk_mb", kindInt},
-	"mount.upload_parallel":   {"mount", "upload_parallel", kindInt},
-	"log.level":               {"log", "level", kindString},
-	"telegram.proxy":          {"telegram", "proxy", kindString},
+	"web.port":                             {"web", "port", kindInt},
+	"downloads.dir":                        {"downloads", "dir", kindString},
+	"downloads.backfill_thumb_on_download": {"downloads", "backfill_thumb_on_download", kindBool},
+	"mount.sync_seconds":                   {"mount", "sync_seconds", kindInt},
+	"mount.auto_sync":                      {"mount", "auto_sync", kindBool},
+	"mount.download_parallel":              {"mount", "download_parallel", kindInt},
+	"mount.read_chunk_mb":                  {"mount", "read_chunk_mb", kindInt},
+	"mount.upload_parallel":                {"mount", "upload_parallel", kindInt},
+	"log.level":                            {"log", "level", kindString},
+	"telegram.proxy":                       {"telegram", "proxy", kindString},
+	"notify.notify_transfer_complete":      {"notify", "notify_transfer_complete", kindBool},
+	"notify.notify_android_progress":       {"notify", "notify_android_progress", kindBool},
 }
 
 // SettingInfo 描述一个可读写键给界面用。
@@ -57,15 +60,18 @@ type SettingInfo struct {
 //
 // 直接引用运行时默认常量，避免面板显示 15 而实际按 8 秒跑这类分叉。
 var settingDefaults = map[string]string{
-	"web.port":                strconv.Itoa(DefaultWebPort),
-	"downloads.dir":           DefaultDir,
-	"mount.sync_seconds":      strconv.Itoa(DefaultSyncSeconds),
-	"mount.auto_sync":         "true",
-	"mount.download_parallel": strconv.Itoa(DefaultDownloadParallel),
-	"mount.read_chunk_mb":     strconv.Itoa(DefaultReadChunkMB),
-	"mount.upload_parallel":   strconv.Itoa(DefaultUploadParallel),
-	"log.level":               DefaultLogLevel,
-	"telegram.proxy":          "",
+	"web.port":                             strconv.Itoa(DefaultWebPort),
+	"downloads.dir":                        DefaultDir,
+	"downloads.backfill_thumb_on_download": "true",
+	"mount.sync_seconds":                   strconv.Itoa(DefaultSyncSeconds),
+	"mount.auto_sync":                      "true",
+	"mount.download_parallel":              strconv.Itoa(DefaultDownloadParallel),
+	"mount.read_chunk_mb":                  strconv.Itoa(DefaultReadChunkMB),
+	"mount.upload_parallel":                strconv.Itoa(DefaultUploadParallel),
+	"log.level":                            DefaultLogLevel,
+	"telegram.proxy":                       "",
+	"notify.notify_transfer_complete":      "false",
+	"notify.notify_android_progress":       "false",
 }
 
 // DefaultValue 返回一个键的缺省值。

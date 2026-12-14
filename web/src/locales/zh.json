@@ -287,7 +287,15 @@
     "shortcutListening": "请按键…",
     "shortcutReset": "恢复默认",
     "shortcutResetAll": "全部恢复默认",
-    "shortcutConflict": "「{key}」已经被「{action}」占用"
+    "shortcutConflict": "「{key}」已经被「{action}」占用",
+    "notificationsTitle": "通知",
+    "notifyTransferCompleteLabel": "传输完成通知",
+    "notifyTransferCompleteHint": "上传或下载完成时发送系统通知",
+    "notifyAndroidProgressLabel": "通知栏显示传输进度",
+    "notifyAndroidProgressHint": "在系统通知栏实时显示当前上传与下载进度",
+    "thumbnailsTitle": "媒体与缩略图",
+    "backfillThumbOnDownloadLabel": "下载时自动补全缺失缩略图",
+    "backfillThumbOnDownloadHint": "下载缺少缩略图的图片或视频时，自动生成轻量缩略图以便后续快速预览"
   },
   "settingSections": {
     "web": "面板",

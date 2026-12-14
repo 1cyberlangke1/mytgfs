@@ -45,7 +45,16 @@ export function shortcutLabel(t: Translations, action: ShortcutAction): string {
 export const SECTION_ORDER = ['telegram', 'mount', 'downloads', 'log'];
 
 // PANEL_HIDDEN 是不在面板里出现的键：端口只能在启动参数或 config.toml 里改。
-export const PANEL_HIDDEN = new Set(['web.port']);
+export const PANEL_HIDDEN = new Set([
+  'web.port',
+  'notify_transfer_complete',
+  'notify_android_progress',
+  'notify.notify_transfer_complete',
+  'notify.notify_android_progress',
+  'backfill_thumb_on_download',
+  'downloads.backfill_thumb_on_download',
+  'thumb.backfill_thumb_on_download',
+]);
 
 // sectionOf 取 "mount.sync_seconds" 的 "mount"。
 export function sectionOf(key: string): string {

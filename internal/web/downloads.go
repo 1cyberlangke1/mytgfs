@@ -65,7 +65,8 @@ type downloadTask struct {
 	dir    string
 	tmp    string
 	// stop 在旧协程真正退出后关闭：继续时先等它走完，避免两个协程同时写同一个临时文件
-	stop chan struct{}
+	stop  chan struct{}
+	entry fm.Entry
 }
 
 // clone 返回可安全返回给 HTTP 层的副本。
@@ -81,11 +82,13 @@ func (t *downloadTask) clone() downloadTask {
 // open 按卷名取文件后端；dirFn 每次操作现取目录（空串表示功能不可用），
 // 配置里改 downloads.dir 后无需重启
 type downloadStore struct {
-	dirFn  func() string
-	open   func(volume string) (fm.Files, bool)
-	events push.Events
-	base   context.Context
-	cancel context.CancelFunc
+	dirFn           func() string
+	open            func(volume string) (fm.Files, bool)
+	events          push.Events
+	thumbs          *thumbCache
+	backfillEnabled func() bool
+	base            context.Context
+	cancel          context.CancelFunc
 	// mu 同时保护目录命名与任务表，避免同一瞬间两次下载抢同一个文件名
 	mu    sync.Mutex
 	tasks map[string]*downloadTask
@@ -225,6 +228,7 @@ func (d *downloadStore) Start(vol, p string) (downloadTask, error) {
 		State: downloadRunning,
 		dir:   dir,
 		tmp:   tmpName,
+		entry: info,
 	}
 	d.mu.Lock()
 	d.tasks[t.ID] = t
@@ -428,6 +432,10 @@ func (d *downloadStore) run(t *downloadTask) {
 	if s, ok := src.(interface{ MarkStream() }); ok {
 		s.MarkStream()
 	}
+	// 顺序大文件下载跳过读块缓存，避免冲刷 32MiB 媒体预览缓存
+	if b, ok := src.(interface{ BypassCache() }); ok {
+		b.BypassCache()
+	}
 	if offset > 0 {
 		if _, err := src.Seek(offset, io.SeekStart); err != nil {
 			fail(err)
@@ -447,7 +455,9 @@ func (d *downloadStore) run(t *downloadTask) {
 			return
 		}
 	}
-	buf := make([]byte, downloadChunk)
+	bp := getCopyBuf()
+	defer putCopyBuf(bp)
+	buf := (*bp)[:downloadChunk]
 	for {
 		n, rerr := src.Read(buf)
 		if n > 0 {
@@ -511,8 +521,39 @@ func (d *downloadStore) finalize(t *downloadTask) {
 		d.notify()
 		return
 	}
+	vol, p, entry := t.Vol, t.Path, t.entry
+	d.mu.Unlock()
+	// 文件已原子落盘：按配置从本地成品补全缺失缩略图，不重新拉远端也不持任务锁解码
+	d.backfillThumb(vol, p, entry, target)
+	d.mu.Lock()
 	delete(d.tasks, t.ID)
 	d.order = slices.DeleteFunc(d.order, func(x string) bool { return x == t.ID })
 	d.mu.Unlock()
 	d.notify()
+}
+
+// backfillThumb 在图片下载落盘后按配置自动补全缺失的本地缩略图缓存。
+//
+// 输入：vol 卷名；p 卷内路径；e 文件元信息；localPath 最终落盘路径
+// 输出：无
+// 预期：配置关闭、非支持图片或缓存已存在时直接跳过；仅读本地文件生成 320px JPEG，绝不回源拉原图
+func (d *downloadStore) backfillThumb(vol, p string, e fm.Entry, localPath string) {
+	if d.thumbs == nil {
+		return
+	}
+	if d.backfillEnabled != nil && !d.backfillEnabled() {
+		return
+	}
+	if !thumbExts[strings.ToLower(path.Ext(p))] {
+		return
+	}
+	key := thumbKey(vol, p, e)
+	if d.thumbs.load(vol, p, key) != nil {
+		return
+	}
+	data := d.thumbs.generateLocal(localPath, thumbMaxSide)
+	if len(data) == 0 {
+		return
+	}
+	d.thumbs.save(vol, p, key, data)
 }

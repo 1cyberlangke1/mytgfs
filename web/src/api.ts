@@ -6,7 +6,7 @@
 // mytgfs/internal/web.Bridge.Do 转发，调用方仍按 fetch 语义使用。
 import { isAndroid, openNativeFile } from './platform';
 import { wailsRuntime } from './runtime';
-import { makeVideoThumb } from './utils/videoThumb';
+import { makeUploadThumb } from './utils/videoThumb';
 
 /** ApiError 携带后端返回的可读原因与 HTTP 状态码。 */
 class ApiError extends Error {
@@ -156,10 +156,19 @@ interface ApiSettingDef {
   key: string;
   kind: 'string' | 'int' | 'bool';
 }
+export interface ApiProgress {
+  state_code?: string;
+  transfers?: ApiTransfer[];
+  queue?: ApiQueueItem[];
+  downloadTasks?: ApiDownloadTask[];
+}
 export interface ApiSettings {
   schema: ApiSettingDef[];
   values: Record<string, string>;
   rawConfigText: string;
+  notify_transfer_complete?: boolean;
+  notify_android_progress?: boolean;
+  backfill_thumb_on_download?: boolean;
 }
 export interface ApiAutostart {
   enabled: boolean;
@@ -201,6 +210,28 @@ export interface ApiIdentity {
 
 // ---- 状态与同步 ----
 export const getState = () => request<ApiState>('/api/state');
+// fetchProgress 请求轻量进度接口；遇到 404 时平滑回落 getState() 兼容旧后端。
+export async function fetchProgress(): Promise<ApiProgress> {
+  try {
+    const res = await request<ApiProgress & { status?: ApiState['status']; tasks?: ApiDownloadTask[] }>('/api/progress');
+    return {
+      state_code: res.state_code ?? res.status?.state_code,
+      transfers: res.transfers ?? res.status?.transfers ?? [],
+      queue: res.queue ?? res.status?.queue ?? [],
+      downloadTasks: res.downloadTasks ?? res.tasks,
+    };
+  } catch (err) {
+    if (err instanceof ApiError && err.status === 404) {
+      const st = await getState();
+      return {
+        state_code: st.status?.state_code,
+        transfers: st.status?.transfers ?? [],
+        queue: st.status?.queue ?? [],
+      };
+    }
+    throw err;
+  }
+}
 export const rebuildVolume = (volume: string, signal?: AbortSignal) =>
   request<{ files: number }>(`/api/rebuild?vol=${encodeURIComponent(volume)}`, { method: 'POST', signal });
 
@@ -352,7 +383,7 @@ export async function uploadFile(
   // 抽帧与分片并行：抽帧慢不挡内容上传，提交前再等它一次，并复用同一份抽帧结果
   const thumbTask = resume?.id
     ? Promise.resolve()
-    : makeVideoThumb(file).then((blob) => {
+    : makeUploadThumb(file).then((blob) => {
         extractedThumb = blob;
         return blob ? putUploadThumb(session.id, blob) : undefined;
       });
@@ -444,7 +475,7 @@ export const openDownloads = () => request<{ opened: boolean }>('/api/downloads/
 
 // ---- 设置与自启 ----
 export const getSettings = () => request<ApiSettings>('/api/settings');
-export const saveSettings = (values: Record<string, string>) =>
+export const saveSettings = (values: Record<string, string | boolean>) =>
   request<{ saved: boolean }>('/api/settings', json('PUT', { values }));
 export const getAutostart = () => request<ApiAutostart>('/api/autostart');
 export const setAutostart = (enabled: boolean) => request<ApiAutostart>('/api/autostart', json('POST', { enabled }));

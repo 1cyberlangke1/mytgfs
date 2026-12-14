@@ -1,15 +1,18 @@
 // @vitest-environment jsdom
 //
-// 上传分片直发 Blob 的回归测试（Wails #6530）。
+// 上传分片直发 Blob 与图片/视频缩略图上传的回归测试（Wails #6530）。
 //
-// 输入：大于一个分片（4 MiB）的 File
-// 输出：每片的请求体与进度回调
+// 输入：大于一个分片（4 MiB）的 File，以及 8K 图片与视频 File
+// 输出：每片的请求体、进度回调与 PUT /api/upload/thumb 请求
 // 预期：XHR 收到的是 Blob 而非 ArrayBuffer，不做整块拷贝；
-//       缩略图 PUT 的 body 同样是 Blob；进度最终到达 1 
+//       图片与视频均走 makeUploadThumb 并触发 PUT /api/upload/thumb；进度最终到达 1
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
+const makeUploadThumbMock = vi.fn(async (_file: File) => new Blob(['thumb'], { type: 'image/jpeg' }));
+
 vi.mock('./utils/videoThumb', () => ({
-  makeVideoThumb: vi.fn(async () => new Blob(['thumb'], { type: 'image/jpeg' })),
+  makeVideoThumb: vi.fn(async () => new Blob(['video-thumb'], { type: 'image/jpeg' })),
+  makeUploadThumb: (file: File) => makeUploadThumbMock(file),
   thumbScale: () => 1,
   THUMB_MAX_PIXELS: 1,
 }));
@@ -61,12 +64,13 @@ class FakeXHR {
   }
 }
 
-describe('uploadFile 分片直发 Blob', () => {
+describe('uploadFile 分片直发 Blob 与缩略图上传', () => {
   const fetchCalls: FetchCall[] = [];
 
   beforeEach(() => {
     FakeXHR.instances = [];
     fetchCalls.length = 0;
+    makeUploadThumbMock.mockClear();
     vi.stubGlobal('XMLHttpRequest', FakeXHR);
     vi.stubGlobal(
       'fetch',
@@ -104,16 +108,30 @@ describe('uploadFile 分片直发 Blob', () => {
     expect(onProgress).toHaveBeenCalledWith(1);
   });
 
-  it('缩略图 PUT 直接以 Blob 作为 body 发送', async () => {
+  it('视频上传调用 makeUploadThumb 并以 Blob 发送 PUT /api/upload/thumb', async () => {
     const file = new File(['abc'], 'clip.mp4', { type: 'video/mp4' });
 
     await uploadFile('v1', '/', '', 'clip.mp4', file);
 
+    expect(makeUploadThumbMock).toHaveBeenCalledWith(file);
     const thumb = fetchCalls.find((c) => c.url.includes('/api/upload/thumb'));
     expect(thumb).toBeDefined();
     expect(thumb!.init?.method).toBe('PUT');
     expect(thumb!.init?.body).toBeInstanceOf(Blob);
     expect((thumb!.init!.body as Blob).size).toBe(5);
+  });
+
+  it('图片上传调用 makeUploadThumb 并触发 PUT /api/upload/thumb', async () => {
+    const file = new File(['8k-image-bytes'], 'landscape-8k.jpg', { type: 'image/jpeg' });
+
+    const res = await uploadFile('v1', '/', '', 'landscape-8k.jpg', file);
+
+    expect(makeUploadThumbMock).toHaveBeenCalledWith(file);
+    expect(res.thumb).toBeInstanceOf(Blob);
+    const thumb = fetchCalls.find((c) => c.url.includes('/api/upload/thumb'));
+    expect(thumb).toBeDefined();
+    expect(thumb!.init?.method).toBe('PUT');
+    expect(thumb!.init?.body).toBeInstanceOf(Blob);
   });
 
   it('putChunk 在分片完成与中止时对等清理 abort 监听', async () => {

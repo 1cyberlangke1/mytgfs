@@ -19,6 +19,37 @@ type Config struct {
 	Web       Web       `toml:"web"`
 	Downloads Downloads `toml:"downloads"`
 	Log       Log       `toml:"log"`
+	Notify    Notify    `toml:"notify"`
+	// NotifyTransferComplete 控制是否发送传输完成系统通知，默认关闭。
+	NotifyTransferComplete bool `toml:"notify_transfer_complete"`
+	// NotifyAndroidProgress 控制是否在 Android 通知栏显示传输进度条，默认关闭。
+	NotifyAndroidProgress bool `toml:"notify_android_progress"`
+	// BackfillThumbOnDownload 控制下载完成后是否用本地文件补全缺失缩略图，默认开启。
+	BackfillThumbOnDownload bool `toml:"backfill_thumb_on_download"`
+}
+
+// Notify 是通知配置段，所有开关默认关闭。
+type Notify struct {
+	NotifyTransferComplete bool `toml:"notify_transfer_complete"`
+	NotifyAndroidProgress  bool `toml:"notify_android_progress"`
+}
+
+// TransferCompleteNotify 返回是否启用传输完成通知（默认 false）。
+func (c Config) TransferCompleteNotify() bool {
+	return c.NotifyTransferComplete || c.Notify.NotifyTransferComplete
+}
+
+// AndroidProgressNotify 返回是否启用 Android 传输进度通知（默认 false）。
+func (c Config) AndroidProgressNotify() bool {
+	return c.NotifyAndroidProgress || c.Notify.NotifyAndroidProgress
+}
+
+// BackfillThumbEnabled 返回下载完成后是否用本地文件补全缺失缩略图（默认 true）。
+func (c Config) BackfillThumbEnabled() bool {
+	if c.Downloads.BackfillThumbOnDownload != nil {
+		return *c.Downloads.BackfillThumbOnDownload
+	}
+	return true
 }
 
 // Web 是本地面板配置。
@@ -169,9 +200,31 @@ type Volume struct {
 // 输出：Config
 // 预期：文件不存在或语法错误时返回 error
 func Load(path string) (Config, error) {
-	var c Config
-	if _, err := toml.DecodeFile(path, &c); err != nil {
+	c := Config{BackfillThumbOnDownload: true}
+	md, err := toml.DecodeFile(path, &c)
+	if err != nil {
 		return c, err
+	}
+	if c.Notify.NotifyTransferComplete {
+		c.NotifyTransferComplete = true
+	} else if c.NotifyTransferComplete {
+		c.Notify.NotifyTransferComplete = true
+	}
+	if c.Notify.NotifyAndroidProgress {
+		c.NotifyAndroidProgress = true
+	} else if c.NotifyAndroidProgress {
+		c.Notify.NotifyAndroidProgress = true
+	}
+	switch {
+	case md.IsDefined("downloads", "backfill_thumb_on_download") && c.Downloads.BackfillThumbOnDownload != nil:
+		c.BackfillThumbOnDownload = *c.Downloads.BackfillThumbOnDownload
+	case md.IsDefined("backfill_thumb_on_download"):
+		v := c.BackfillThumbOnDownload
+		c.Downloads.BackfillThumbOnDownload = &v
+	default:
+		v := true
+		c.BackfillThumbOnDownload = true
+		c.Downloads.BackfillThumbOnDownload = &v
 	}
 	return c, nil
 }

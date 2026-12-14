@@ -60,6 +60,33 @@ async function withFeedback<T>(
   }
 }
 
+// downloadsEqual 与 downloadTasksEqual 做轻量相等判断，数据无变化时保留旧引用避免无效重渲染。
+function downloadsEqual(a: DownloadItem[], b: DownloadItem[]): boolean {
+  if (a.length !== b.length) return false;
+  return a.every((item, i) => {
+    const n = b[i];
+    return !!n && item.name === n.name && item.size === n.size && item.mod === n.mod && item.path === n.path;
+  });
+}
+
+function downloadTasksEqual(a: DownloadTask[], b: DownloadTask[]): boolean {
+  if (a.length !== b.length) return false;
+  return a.every((task, i) => {
+    const n = b[i];
+    return (
+      !!n &&
+      task.id === n.id &&
+      task.name === n.name &&
+      task.vol === n.vol &&
+      task.path === n.path &&
+      task.size === n.size &&
+      task.done === n.done &&
+      task.state === n.state &&
+      task.error === n.error
+    );
+  });
+}
+
 export function useDownloads(p: {
   activeTab: NavTab;
   t: Translations;
@@ -80,13 +107,20 @@ export function useDownloads(p: {
   const localeRef = useRef(locale);
   localeRef.current = locale;
 
+  const syncDownloadTasks = useCallback((nextTasks: DownloadTask[]) => {
+    setDownloadTasks((prev) => (downloadTasksEqual(prev, nextTasks) ? prev : nextTasks));
+  }, []);
+
   const reloadDownloads = useCallback(async () => {
     if (!platformCaps.downloads) return;
     try {
       const res = await getDownloads();
-      setDownloads(res.files ?? []);
-      setDownloadTasks(res.tasks ?? []);
-      setDownloadsDir(res.dir ?? '');
+      const nextFiles = res.files ?? [];
+      const nextTasks = res.tasks ?? [];
+      const nextDir = res.dir ?? '';
+      setDownloads((prev) => (downloadsEqual(prev, nextFiles) ? prev : nextFiles));
+      setDownloadTasks((prev) => (downloadTasksEqual(prev, nextTasks) ? prev : nextTasks));
+      setDownloadsDir((prev) => (prev === nextDir ? prev : nextDir));
       clearProblem('downloads');
     } catch (err) {
       setProblem('downloads', interpolate(tRef.current.errors.downloads, { message: errText(err) }, localeRef.current));
@@ -182,7 +216,7 @@ export function useDownloads(p: {
       .catch((err) => pushToast(errText(err), 'error'));
 
   return {
-    downloads, downloadTasks, downloadsDir, reloadDownloads, downloadedPreview,
+    downloads, downloadTasks, downloadsDir, reloadDownloads, syncDownloadTasks, downloadedPreview,
     startFileDownload, controlTask, removeFile, openDir, exportDir, previewDownloaded, openFile,
   };
 }

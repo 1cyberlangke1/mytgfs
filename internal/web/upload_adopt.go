@@ -4,6 +4,7 @@ package web
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -82,6 +83,7 @@ func (u *uploadAPI) handleCommit(w http.ResponseWriter, r *http.Request) {
 		replyJSONError(w, http.StatusInternalServerError, cerr.Error())
 		return
 	}
+	thumb, thumbBytes := u.prepareImageThumb(s.target, temp, thumb)
 	job, err := m.AdoptUpload(r.Context(), s.target, temp, done, sha, thumb)
 	if err != nil {
 		u.drop(s.id)
@@ -91,7 +93,8 @@ func (u *uploadAPI) handleCommit(w http.ResponseWriter, r *http.Request) {
 		replyJSONError(w, http.StatusBadRequest, fmError(err))
 		return
 	}
-	// 入队成功后临时文件与缩略图所有权才交给文件后端
+	// 入队成功后临时文件与缩略图所有权才交给文件后端，同时预热本地缩略图磁盘缓存
+	u.warmThumbCache(r.Context(), m, s.vol, s.target, thumbBytes)
 	s.mu.Lock()
 	s.adopted = true
 	s.thumb = ""
@@ -121,7 +124,7 @@ type adoptRequest struct {
 // 输出：JSON {path,job}；路径非法/不可读/空文件返回 400
 // 预期：
 //   - 字节不经 JS 层：单文件走原生选择器路径，文件夹走 Android fd（/proc/self/fd/N）
-//   - 摘要流式计算，不把文件读进内存
+//   - 摘要流式计算，不把文件读进内存；fd 路径一遍拷贝同步算出摘要，不二次读盘
 //   - 成功后文件所有权交给文件后端，磁盘上的临时副本由它消费
 func (u *uploadAPI) handleAdopt(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
@@ -160,12 +163,16 @@ func (u *uploadAPI) handleAdopt(w http.ResponseWriter, r *http.Request) {
 		replyJSONError(w, http.StatusBadRequest, i18n.T("err.upload_bad_request"))
 		return
 	}
-	// /proc/self/fd/N 只保证调用期间有效：先落一份到本层临时目录，
+	// /proc/self/fd/N 只保证调用期间有效：先一遍拷贝落到本层临时目录并同步算摘要，
 	// 之后队列再慢慢上传。其它路径由调用方保证生命周期，直接接管。
 	src := req.Path
 	adopted := false
+	var (
+		fileSize int64
+		sha      string
+	)
 	if strings.HasPrefix(src, "/proc/self/fd/") {
-		tmp, _, cpErr := copyFdToTemp(u.tmpDir, src)
+		tmp, sz, sum, cpErr := copyFdToTemp(u.tmpDir, src)
 		if cpErr != nil {
 			// 安卓的 SAF fd 可能不允许二次打开：这里必须留下系统错误，
 			// 否则前端只会看到一个笼统的 400。
@@ -181,23 +188,30 @@ func (u *uploadAPI) handleAdopt(w http.ResponseWriter, r *http.Request) {
 				_ = os.Remove(tmp)
 			}
 		}()
-	}
-	f, err := os.Open(src)
-	if err != nil {
-		replyJSONError(w, http.StatusBadRequest, i18n.T("err.upload_bad_request"))
-		return
-	}
-	st, statErr := f.Stat()
-	if statErr != nil || st.IsDir() || st.Size() <= 0 {
+		if sz <= 0 {
+			replyJSONError(w, http.StatusBadRequest, i18n.T("err.upload_empty"))
+			return
+		}
+		fileSize, sha = sz, sum
+	} else {
+		f, err := os.Open(src)
+		if err != nil {
+			replyJSONError(w, http.StatusBadRequest, i18n.T("err.upload_bad_request"))
+			return
+		}
+		st, statErr := f.Stat()
+		if statErr != nil || st.IsDir() || st.Size() <= 0 {
+			f.Close()
+			replyJSONError(w, http.StatusBadRequest, i18n.T("err.upload_empty"))
+			return
+		}
+		sum, hashErr := upload.Hash(f, st.Size())
 		f.Close()
-		replyJSONError(w, http.StatusBadRequest, i18n.T("err.upload_empty"))
-		return
-	}
-	sha, hashErr := upload.Hash(f, st.Size())
-	f.Close()
-	if hashErr != nil {
-		replyJSONError(w, http.StatusBadRequest, i18n.T("err.upload_bad_request"))
-		return
+		if hashErr != nil {
+			replyJSONError(w, http.StatusBadRequest, i18n.T("err.upload_bad_request"))
+			return
+		}
+		fileSize, sha = st.Size(), sum
 	}
 	m, _ := u.manager(req.Vol)
 	if err := ensureParents(r.Context(), m, target); err != nil {
@@ -205,7 +219,8 @@ func (u *uploadAPI) handleAdopt(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	thumb := u.acceptThumb(req.Thumb)
-	job, err := m.AdoptUpload(r.Context(), target, src, st.Size(), sha, thumb)
+	thumb, thumbBytes := u.prepareImageThumb(target, src, thumb)
+	job, err := m.AdoptUpload(r.Context(), target, src, fileSize, sha, thumb)
 	if err != nil {
 		if thumb != "" {
 			// 没有入队就没有执行体来删这张小图
@@ -214,34 +229,38 @@ func (u *uploadAPI) handleAdopt(w http.ResponseWriter, r *http.Request) {
 		replyJSONError(w, http.StatusBadRequest, fmError(err))
 		return
 	}
+	u.warmThumbCache(r.Context(), m, req.Vol, target, thumbBytes)
 	adopted = true
 	replyJSON(w, http.StatusOK, map[string]any{"path": target, "job": job})
 }
 
-// copyFdToTemp 把 /proc/self/fd/N 的内容复制到本层临时目录。
+// copyFdToTemp 把 /proc/self/fd/N 的内容复制到本层临时目录并同步计算 SHA-256。
 //
 // 输入：dir 临时目录；src fd 路径
-// 输出：新文件路径、字节数、error
-// 预期：调用返回后原 fd 可以关闭；目标文件已 fsync，避免队列读到短文件
-func copyFdToTemp(dir, src string) (string, int64, error) {
+// 输出：新文件路径、字节数、十六进制 SHA-256、error
+// 预期：一遍拷贝同步算摘要，消除二次整文件读盘；入库前做一次 Sync 避免队列读到短文件
+func copyFdToTemp(dir, src string) (string, int64, string, error) {
 	in, err := openHostFile(src)
 	if err != nil {
-		return "", 0, err
+		return "", 0, "", err
 	}
 	defer in.Close()
 	// 安卓宿主的 data/tmp 可能还没被创建：CreateTemp 在缺失目录上直接失败，
 	// 先把目录补出来，失败才算真正错误。
 	if dir != "" {
 		if err := os.MkdirAll(dir, 0o700); err != nil {
-			return "", 0, err
+			return "", 0, "", err
 		}
 	}
 	out, err := os.CreateTemp(dir, ".mytgfs-dav-fd-*")
 	if err != nil {
-		return "", 0, err
+		return "", 0, "", err
 	}
 	name := out.Name()
-	n, err := io.Copy(out, in)
+	h := sha256.New()
+	bp := getCopyBuf()
+	n, err := io.CopyBuffer(io.MultiWriter(out, h), in, *bp)
+	putCopyBuf(bp)
 	if err == nil {
 		err = out.Sync()
 	}
@@ -250,9 +269,9 @@ func copyFdToTemp(dir, src string) (string, int64, error) {
 	}
 	if err != nil {
 		_ = os.Remove(name)
-		return "", 0, err
+		return "", 0, "", err
 	}
-	return name, n, nil
+	return name, n, hex.EncodeToString(h.Sum(nil)), nil
 }
 
 // ensureParents 建好目标文件的父目录层级。
@@ -416,4 +435,40 @@ func isPathWithin(root, target string) bool {
 		return false
 	}
 	return true
+}
+
+// prepareImageThumb 在图片上传未提供前端缩略图时，从本地临时文件生成 320px JPEG 缩略图。
+//
+// 输入：target 卷内目标路径；localPath 本地临时文件路径；existingThumb 前端或宿主已提供的缩略图路径
+// 输出：挂载给 AdoptUpload 的缩略图路径；JPEG 字节（供入队后预热本地 thumbs 缓存）
+func (u *uploadAPI) prepareImageThumb(target, localPath, existingThumb string) (string, []byte) {
+	if existingThumb != "" {
+		b, _ := os.ReadFile(existingThumb)
+		return existingThumb, b
+	}
+	if !thumbExts[strings.ToLower(path.Ext(target))] {
+		return "", nil
+	}
+	b := u.thumbs.generateLocal(localPath, thumbMaxSide)
+	if len(b) == 0 {
+		return "", nil
+	}
+	saved := saveThumb(u.tmpDir, b)
+	if saved == "" {
+		return "", b
+	}
+	return saved, b
+}
+
+// warmThumbCache 在上传入队成功后将缩略图字节预热写入本地磁盘缓存，
+// 后续预览超大图片时直接命中本地缓存而无需回源拉原图。
+func (u *uploadAPI) warmThumbCache(ctx context.Context, m fm.Files, vol, target string, thumbBytes []byte) {
+	if u.thumbs == nil || len(thumbBytes) == 0 {
+		return
+	}
+	e, err := m.Info(ctx, target)
+	if err != nil || e.Dir {
+		return
+	}
+	u.thumbs.save(vol, target, thumbKey(vol, target, e), thumbBytes)
 }

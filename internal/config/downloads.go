@@ -15,6 +15,8 @@ type Downloads struct {
 	// Dir 是下载文件落盘的目录；空则用 DefaultDir。
 	// 绝对路径原样使用，相对路径按程序目录解析。
 	Dir string `toml:"dir"`
+	// BackfillThumbOnDownload 控制下载完成后是否用本地文件补全缺失缩略图；缺省（nil）视为开启。
+	BackfillThumbOnDownload *bool `toml:"backfill_thumb_on_download"`
 }
 
 // EffectiveDir 返回实际使用的下载目录（未展开相对路径）。

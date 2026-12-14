@@ -158,6 +158,9 @@ func ServeListener(ctx context.Context, ln net.Listener, configPath string, opts
 func newMux(configPath string, opts Options, embedded bool) *router {
 	rt := newRouter(opts.Push)
 	api := newFilesAPI(opts.Files, opts.Volumes, opts.Stats, opts.ThumbDir)
+	if api != nil {
+		api.remoteThumb = opts.VideoThumb
+	}
 	// 旧版 flat 布局的缩略图残留按天清扫：新布局按卷分目录，旧文件自然衰减。
 	// NewHandler 可能被多次调用（测试 / 重建 handler），清扫只对同一目录跑一次
 	sweepThumbsOnce(thumbRootDir(opts.ThumbDir))
@@ -183,6 +186,17 @@ func newMux(configPath string, opts Options, embedded bool) *router {
 		}
 		return api.lookup(v)
 	}, opts.Push)
+	if api != nil {
+		dl.thumbs = api.thumbs
+	}
+	dl.backfillEnabled = func() bool {
+		cur, err := config.Load(configPath)
+		if err != nil {
+			return true
+		}
+		return cur.BackfillThumbEnabled()
+	}
+	rt.route("/api/progress", handleAPIProgress(api, dl))
 	rt.route("/api/downloads", handleAPIDownloads(dl))
 	rt.addCloser(dl.Close)
 	rt.route("/api/downloads/task", handleAPIDownloadTask(dl))
@@ -217,6 +231,9 @@ func newMux(configPath string, opts Options, embedded bool) *router {
 
 	// 分片上传会话（大文件续传）
 	up := newUploadAPIWithMode(opts.Files, opts.TempDir, embedded)
+	if up != nil && api != nil {
+		up.thumbs = api.thumbs
+	}
 	rt.routeFunc("/api/upload/init", up.handleInit)
 	rt.routeFunc("/api/upload/chunk", up.handleChunk)
 	rt.routeFunc("/api/upload/thumb", up.handleThumb)

@@ -287,7 +287,15 @@
     "shortcutListening": "Press keys…",
     "shortcutReset": "Reset",
     "shortcutResetAll": "Reset all",
-    "shortcutConflict": "\"{key}\" is already used by {action}"
+    "shortcutConflict": "\"{key}\" is already used by {action}",
+    "notificationsTitle": "Notifications",
+    "notifyTransferCompleteLabel": "Transfer complete notifications",
+    "notifyTransferCompleteHint": "Send a system notification when uploads or downloads finish",
+    "notifyAndroidProgressLabel": "Show transfer progress in notification bar",
+    "notifyAndroidProgressHint": "Display live upload and download progress in the Android notification shade",
+    "thumbnailsTitle": "Media & thumbnails",
+    "backfillThumbOnDownloadLabel": "Auto-generate missing thumbnails on download",
+    "backfillThumbOnDownloadHint": "Automatically create lightweight thumbnails when downloading images or videos that lack one"
   },
   "settingSections": {
     "web": "Panel",

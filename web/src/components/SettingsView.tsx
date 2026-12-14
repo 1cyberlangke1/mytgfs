@@ -2,7 +2,8 @@ import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { Check, Loader2, Save } from 'lucide-react';
 import { motion } from 'motion/react';
 import { getAutostart, setAutostart } from '../api';
-import type { AppSettingDef, AppSettings, Locale } from '../types';
+import { platformCaps, requestAndroidNotificationPermission } from '../platform';
+import type { AppSettingDef, AppSettings, Locale, SettingValue } from '../types';
 import { errText } from '../utils/errorText';
 import { formatNumber, type Translations } from '../utils/i18n';
 import {
@@ -22,7 +23,7 @@ function useSettingsForm(p: {
   settings: AppSettings;
   t: Translations;
   canSetDownloadsDir: boolean;
-  onSaveSettings: (values: Record<string, string>) => Promise<void>;
+  onSaveSettings: (values: Record<string, SettingValue>) => Promise<void>;
   onNotifyError: (msg: string) => void;
 }) {
   const { settings, t, canSetDownloadsDir, onSaveSettings, onNotifyError } = p;
@@ -213,13 +214,174 @@ function AutostartCard({ t, onNotifyError }: { t: Translations; onNotifyError: (
     <section className="surface-card rounded-2xl p-6 space-y-4">
       <h2 className="text-sm font-semibold text-zinc-950 dark:text-white">{t.settings.autostartTitle}</h2>
       <div className="flex items-center justify-between gap-4">
-        <div className="space-y-1">
+        <div className="min-w-0 space-y-1">
           <p className="text-xs font-medium text-zinc-700 dark:text-zinc-300">{t.settings.autostartLabel}</p>
           <p className="text-[11px] text-zinc-500 dark:text-zinc-400">{t.settings.autostartHint}</p>
         </div>
-        <div className="flex items-center gap-2">
+        <div className="flex items-center gap-2 shrink-0">
           <Switch checked={enabled === true} disabled={busy} onCheckedChange={toggle} aria-label={t.settings.autostartLabel} />
           <span className="text-xs text-zinc-500 dark:text-zinc-400">{enabled === true ? t.settings.boolOn : t.settings.boolOff}</span>
+        </div>
+      </div>
+    </section>
+  );
+}
+
+type NotifyKey = 'notify_transfer_complete' | 'notify_android_progress';
+
+const resolveBoolSetting = (explicit: boolean | undefined, raw: string | undefined): boolean =>
+  typeof explicit === 'boolean' ? explicit : raw === 'true';
+
+function NotificationsCard(p: {
+  t: Translations;
+  settings: AppSettings;
+  showAndroidProgress: boolean;
+  onSaveSettings: (values: Record<string, SettingValue>) => Promise<void>;
+  onNotifyError: (msg: string) => void;
+}) {
+  const { t, settings, showAndroidProgress, onSaveSettings, onNotifyError } = p;
+  const [transferComplete, setTransferComplete] = useState(() =>
+    resolveBoolSetting(settings.notify_transfer_complete, settings.values.notify_transfer_complete)
+  );
+  const [androidProgress, setAndroidProgress] = useState(() =>
+    resolveBoolSetting(settings.notify_android_progress, settings.values.notify_android_progress)
+  );
+  const [busyKey, setBusyKey] = useState<NotifyKey | ''>('');
+  const requestedPermRef = useRef(false);
+
+  useEffect(() => {
+    setTransferComplete(resolveBoolSetting(settings.notify_transfer_complete, settings.values.notify_transfer_complete));
+    setAndroidProgress(resolveBoolSetting(settings.notify_android_progress, settings.values.notify_android_progress));
+  }, [
+    settings.notify_transfer_complete,
+    settings.notify_android_progress,
+    settings.values.notify_transfer_complete,
+    settings.values.notify_android_progress,
+  ]);
+
+  const toggle = (key: NotifyKey, on: boolean) => {
+    if (showAndroidProgress && on && !requestedPermRef.current) {
+      if (requestAndroidNotificationPermission()) {
+        requestedPermRef.current = true;
+      }
+    }
+    const prev = key === 'notify_transfer_complete' ? transferComplete : androidProgress;
+    if (key === 'notify_transfer_complete') setTransferComplete(on);
+    else setAndroidProgress(on);
+    setBusyKey(key);
+    onSaveSettings({ [key]: on })
+      .catch((err) => {
+        if (key === 'notify_transfer_complete') setTransferComplete(prev);
+        else setAndroidProgress(prev);
+        onNotifyError(errText(err));
+      })
+      .finally(() => setBusyKey(''));
+  };
+
+  return (
+    <section className="surface-card rounded-2xl p-6 space-y-4">
+      <h2 className="text-sm font-semibold text-zinc-950 dark:text-white">{t.settings.notificationsTitle}</h2>
+      <div className="space-y-4">
+        <div className="flex items-center justify-between gap-4">
+          <div className="min-w-0 space-y-1">
+            <p className="text-xs font-medium text-zinc-700 dark:text-zinc-300">{t.settings.notifyTransferCompleteLabel}</p>
+            <p className="text-[11px] text-zinc-500 dark:text-zinc-400">{t.settings.notifyTransferCompleteHint}</p>
+          </div>
+          <div className="flex items-center gap-2 shrink-0">
+            <Switch
+              id="setting-notify_transfer_complete"
+              checked={transferComplete}
+              disabled={busyKey === 'notify_transfer_complete'}
+              onCheckedChange={(on) => toggle('notify_transfer_complete', on)}
+              ariaLabel={t.settings.notifyTransferCompleteLabel}
+            />
+            <span className="text-xs text-zinc-500 dark:text-zinc-400">
+              {transferComplete ? t.settings.boolOn : t.settings.boolOff}
+            </span>
+          </div>
+        </div>
+        {showAndroidProgress && (
+          <div className="flex items-center justify-between gap-4">
+            <div className="min-w-0 space-y-1">
+              <p className="text-xs font-medium text-zinc-700 dark:text-zinc-300">{t.settings.notifyAndroidProgressLabel}</p>
+              <p className="text-[11px] text-zinc-500 dark:text-zinc-400">{t.settings.notifyAndroidProgressHint}</p>
+            </div>
+            <div className="flex items-center gap-2 shrink-0">
+              <Switch
+                id="setting-notify_android_progress"
+                checked={androidProgress}
+                disabled={busyKey === 'notify_android_progress'}
+                onCheckedChange={(on) => toggle('notify_android_progress', on)}
+                ariaLabel={t.settings.notifyAndroidProgressLabel}
+              />
+              <span className="text-xs text-zinc-500 dark:text-zinc-400">
+                {androidProgress ? t.settings.boolOn : t.settings.boolOff}
+              </span>
+            </div>
+          </div>
+        )}
+      </div>
+    </section>
+  );
+}
+
+const resolveBoolDefaultTrue = (explicit: boolean | undefined, raw: string | undefined): boolean => {
+  if (typeof explicit === 'boolean') return explicit;
+  if (raw === undefined || raw === '') return true;
+  return raw === 'true';
+};
+
+function ThumbnailsCard(p: {
+  t: Translations;
+  settings: AppSettings;
+  onSaveSettings: (values: Record<string, SettingValue>) => Promise<void>;
+  onNotifyError: (msg: string) => void;
+}) {
+  const { t, settings, onSaveSettings, onNotifyError } = p;
+  const rawBackfill =
+    settings.values.backfill_thumb_on_download ??
+    settings.values['downloads.backfill_thumb_on_download'] ??
+    settings.values['thumb.backfill_thumb_on_download'];
+  const [backfillOnDownload, setBackfillOnDownload] = useState(() =>
+    resolveBoolDefaultTrue(settings.backfill_thumb_on_download, rawBackfill)
+  );
+  const [busy, setBusy] = useState(false);
+
+  useEffect(() => {
+    setBackfillOnDownload(resolveBoolDefaultTrue(settings.backfill_thumb_on_download, rawBackfill));
+  }, [settings.backfill_thumb_on_download, rawBackfill]);
+
+  const toggle = (on: boolean) => {
+    const prev = backfillOnDownload;
+    setBackfillOnDownload(on);
+    setBusy(true);
+    onSaveSettings({ backfill_thumb_on_download: on })
+      .catch((err) => {
+        setBackfillOnDownload(prev);
+        onNotifyError(errText(err));
+      })
+      .finally(() => setBusy(false));
+  };
+
+  return (
+    <section className="surface-card rounded-2xl p-6 space-y-4">
+      <h2 className="text-sm font-semibold text-zinc-950 dark:text-white">{t.settings.thumbnailsTitle}</h2>
+      <div className="flex items-center justify-between gap-4">
+        <div className="min-w-0 space-y-1">
+          <p className="text-xs font-medium text-zinc-700 dark:text-zinc-300">{t.settings.backfillThumbOnDownloadLabel}</p>
+          <p className="text-[11px] text-zinc-500 dark:text-zinc-400">{t.settings.backfillThumbOnDownloadHint}</p>
+        </div>
+        <div className="flex items-center gap-2 shrink-0">
+          <Switch
+            id="setting-backfill_thumb_on_download"
+            checked={backfillOnDownload}
+            disabled={busy}
+            onCheckedChange={toggle}
+            ariaLabel={t.settings.backfillThumbOnDownloadLabel}
+          />
+          <span className="text-xs text-zinc-500 dark:text-zinc-400">
+            {backfillOnDownload ? t.settings.boolOn : t.settings.boolOff}
+          </span>
         </div>
       </div>
     </section>
@@ -235,9 +397,11 @@ interface SettingsViewProps {
   canUseShortcuts: boolean;
   /** 下载目录可改：安卓固定在应用沙盒里，false 时该字段不渲染 */
   canSetDownloadsDir: boolean;
+  /** 移动端/安卓宿主专属通知栏进度开关 */
+  canNotifyAndroidProgress?: boolean;
   shortcuts: ShortcutMap;
   onChangeShortcuts: (next: ShortcutMap) => void;
-  onSaveSettings: (values: Record<string, string>) => Promise<void>;
+  onSaveSettings: (values: Record<string, SettingValue>) => Promise<void>;
   onNotifyError: (msg: string) => void;
 }
 
@@ -249,6 +413,7 @@ export const SettingsView: React.FC<SettingsViewProps> = (p) => {
     canAutostart,
     canUseShortcuts,
     canSetDownloadsDir,
+    canNotifyAndroidProgress = platformCaps.androidProgressNotification,
     shortcuts,
     onChangeShortcuts,
     onSaveSettings,
@@ -268,6 +433,21 @@ export const SettingsView: React.FC<SettingsViewProps> = (p) => {
       <h1 className="text-xl sm:text-2xl font-semibold tracking-tight text-zinc-950 dark:text-white">{t.settings.title}</h1>
 
       {canAutostart && <AutostartCard t={t} onNotifyError={onNotifyError} />}
+
+      <NotificationsCard
+        t={t}
+        settings={settings}
+        showAndroidProgress={canNotifyAndroidProgress}
+        onSaveSettings={onSaveSettings}
+        onNotifyError={onNotifyError}
+      />
+
+      <ThumbnailsCard
+        t={t}
+        settings={settings}
+        onSaveSettings={onSaveSettings}
+        onNotifyError={onNotifyError}
+      />
 
       {groups.map(([section, defs]) => {
         const dirty = sectionDirty(defs);

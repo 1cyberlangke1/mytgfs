@@ -1,13 +1,23 @@
 import { useCallback, useEffect, useRef, useState, type MutableRefObject } from 'react';
-import type { AppSettings, ConnectionStatus, FileCategory, FileItem, Locale, TransferTask, VolumeInfo } from '../types';
-import { getSettings, getState, listFiles, type ApiFile, type ApiQueueItem, type ApiState, type ApiTransfer } from '../api';
+import type { AppSettings, ConnectionStatus, DownloadTask, FileCategory, FileItem, Locale, NavTab, TransferTask, VolumeInfo } from '../types';
+import { fetchProgress, getSettings, getState, listFiles, type ApiFile, type ApiQueueItem, type ApiState, type ApiTransfer } from '../api';
 import { inferFileCategory, pickActiveVolume } from '../utils/fsLogic';
 import { interpolate, type Translations } from '../utils/i18n';
 import { errText } from '../utils/errorText';
 import { subscribePush } from '../events';
 import { STORAGE_KEYS, loadFromStorage, urlParam } from '../utils/storage';
 
-const EMPTY_SETTINGS: AppSettings = { schema: [], values: {} };
+const EMPTY_SETTINGS: AppSettings = {
+  schema: [],
+  values: {},
+  notify_transfer_complete: false,
+  notify_android_progress: false,
+  backfill_thumb_on_download: true,
+};
+
+const parseBool = (value: unknown): boolean => value === true || value === 'true';
+const parseBoolDefaultTrue = (value: unknown): boolean =>
+  value === undefined || value === null || value === '' ? true : value === true || value === 'true';
 
 // toFileItem 把服务端条目转成前端展示结构。
 const toFileItem = (f: ApiFile): FileItem => ({
@@ -164,8 +174,10 @@ export function usePanelData(p: {
   setProblem: (key: string, text: string) => void;
   clearProblem: (key: string) => void;
   reloadDownloads: () => Promise<void>;
+  activeTab?: NavTab;
+  syncDownloadTasks?: (tasks: DownloadTask[]) => void;
 }) {
-  const { tRef, localeRef, setProblem, clearProblem, reloadDownloads } = p;
+  const { tRef, localeRef, setProblem, clearProblem, reloadDownloads, activeTab, syncDownloadTasks } = p;
   const initialVol = urlParam('vol') || loadFromStorage<string>(STORAGE_KEYS.activeVol, '');
   const [volumes, setVolumes] = useState<VolumeInfo[]>([]);
   const [files, setFiles] = useState<FileItem[]>([]);
@@ -200,8 +212,12 @@ export function usePanelData(p: {
   // connectCountRef 数 onConnect 次数：第一次是冷启动，后续才是重连
   const connectCountRef = useRef(0);
   // dirtyRef 是页面不可见期间攒下的待补拉标记，可见时合并补拉一次并清零
-  const dirtyRef = useRef({ status: false, files: false, downloads: false, settings: false });
+  const dirtyRef = useRef({ status: false, progress: false, files: false, downloads: false, settings: false });
   const lastVisibleFlushRef = useRef(0);
+  const activeTabRef = useRef<NavTab | undefined>(activeTab);
+  activeTabRef.current = activeTab;
+  const syncDownloadTasksRef = useRef(syncDownloadTasks);
+  syncDownloadTasksRef.current = syncDownloadTasks;
 
   const selectVolume = useCallback((id: string) => {
     preferredVolume.current = id;
@@ -267,6 +283,32 @@ export function usePanelData(p: {
     }
   }, [sampleDownloads, setProblem, clearProblem]);
 
+  // reloadProgress 走轻量 /api/progress：仅更新传输进度、队列与下载任务，避免在纯上传或非下载页扫描下载目录。
+  const reloadProgress = useCallback(async () => {
+    try {
+      const pg = await fetchProgress();
+      if (pg.state_code) {
+        const next = connOf({ state_code: pg.state_code });
+        const prev = connRef.current;
+        if (next === 'connected' && prev !== 'connected' && prev !== 'connecting') onConnectedRef.current();
+        connRef.current = next;
+        setConnectionStatus(next);
+      }
+      const nextTransfers = sampleDownloads(pg.transfers ?? []);
+      setServerTransfers((prev) => (tasksEqual(prev, nextTransfers) ? prev : nextTransfers));
+      const nextQueue = (pg.queue ?? []).map(queueFromServer);
+      setServerQueue((prev) => (tasksEqual(prev, nextQueue) ? prev : nextQueue));
+      if (pg.downloadTasks !== undefined) {
+        syncDownloadTasksRef.current?.(pg.downloadTasks);
+      } else if (activeTabRef.current === 'downloads' && nextTransfers.length > 0) {
+        void reloadDownloads();
+      }
+      clearProblem('state');
+    } catch (err) {
+      setProblem('state', interpolate(tRef.current.errors.state, { message: errText(err) }, localeRef.current));
+    }
+  }, [sampleDownloads, reloadDownloads, setProblem, clearProblem]);
+
   useEffect(() => {
     volumesRef.current = volumes;
   }, [volumes]);
@@ -315,7 +357,28 @@ export function usePanelData(p: {
   const reloadSettings = useCallback(async () => {
     try {
       const s = await getSettings();
-      setSettings((prev) => ({ ...prev, schema: s.schema ?? [], values: s.values ?? {} }));
+      const values = s.values ?? {};
+      setSettings((prev) => ({
+        ...prev,
+        schema: s.schema ?? [],
+        values,
+        notify_transfer_complete:
+          typeof s.notify_transfer_complete === 'boolean'
+            ? s.notify_transfer_complete
+            : parseBool(values.notify_transfer_complete ?? values['notify.notify_transfer_complete']),
+        notify_android_progress:
+          typeof s.notify_android_progress === 'boolean'
+            ? s.notify_android_progress
+            : parseBool(values.notify_android_progress ?? values['notify.notify_android_progress']),
+        backfill_thumb_on_download:
+          typeof s.backfill_thumb_on_download === 'boolean'
+            ? s.backfill_thumb_on_download
+            : parseBoolDefaultTrue(
+                values.backfill_thumb_on_download ??
+                  values['downloads.backfill_thumb_on_download'] ??
+                  values['thumb.backfill_thumb_on_download']
+              ),
+      }));
       clearProblem('settings');
     } catch (err) {
       setProblem('settings', interpolate(tRef.current.errors.settings, { message: errText(err) }, localeRef.current));
@@ -344,6 +407,7 @@ export function usePanelData(p: {
       return { fire, stop: () => window.clearTimeout(timer) };
     };
     const state = throttle(400, () => void reloadState());
+    const progressR = throttle(400, () => void reloadProgress());
     const fileR = throttle(1000, () => void reloadFiles());
     const dl = throttle(400, () => void reloadDownloads());
     // 页面不可见时不发请求，只攒脏标记；回到可见时由 flushDirty 合并补拉
@@ -351,6 +415,10 @@ export function usePanelData(p: {
     const fireState = () => {
       if (isHidden()) dirtyRef.current.status = true;
       else state.fire();
+    };
+    const fireProgress = () => {
+      if (isHidden()) dirtyRef.current.progress = true;
+      else progressR.fire();
     };
     const fireFiles = () => {
       if (isHidden()) dirtyRef.current.files = true;
@@ -389,11 +457,10 @@ export function usePanelData(p: {
           clearProblem('events');
           refreshAll();
         },
-        // 进度事件只动字节数：文件树没变，重拉整棵树在大卷上纯属白烧
+        // 进度事件只走轻量 /api/progress：不重拉文件树，也不在纯上传或非下载页扫描下载目录
         progress: () => {
           clearProblem('events');
-          fireState();
-          fireDownloads();
+          fireProgress();
         },
         config: () => {
           fireSettings();
@@ -419,11 +486,12 @@ export function usePanelData(p: {
     const flushDirty = (): boolean => {
       if (isHidden()) return false;
       const d = dirtyRef.current;
-      if (!d.status && !d.files && !d.downloads && !d.settings) return false;
-      dirtyRef.current = { status: false, files: false, downloads: false, settings: false };
+      if (!d.status && !d.progress && !d.files && !d.downloads && !d.settings) return false;
+      dirtyRef.current = { status: false, progress: false, files: false, downloads: false, settings: false };
       lastVisibleFlushRef.current = Date.now();
       if (d.settings) void reloadSettings();
       if (d.status) state.fire();
+      else if (d.progress) progressR.fire();
       if (d.files) fileR.fire();
       if (d.downloads) dl.fire();
       return true;
@@ -446,6 +514,7 @@ export function usePanelData(p: {
 
     return () => {
       state.stop();
+      progressR.stop();
       fileR.stop();
       dl.stop();
       window.removeEventListener('focus', onFocus);
@@ -456,7 +525,7 @@ export function usePanelData(p: {
       // 仍走单飞首拉入口；initialLoadRef 故意不清，重挂复用同一承诺不重复拉取。
       connectCountRef.current = 0;
     };
-  }, [reloadState, reloadFiles, reloadSettings]);
+  }, [reloadState, reloadProgress, reloadFiles, reloadSettings]);
 
   // 记住每个卷上次停留的目录：刷新后回到原处；目录已被删则回根。
   useEffect(() => {

@@ -13,15 +13,29 @@ import (
 	"mytgfs/internal/i18n"
 )
 
+// settingKeyAliases 把简写通知键映射到规范的 section.key。
+var settingKeyAliases = map[string]string{
+	"notify_transfer_complete":   "notify.notify_transfer_complete",
+	"notify_android_progress":    "notify.notify_android_progress",
+	"backfill_thumb_on_download": "downloads.backfill_thumb_on_download",
+}
+
+func canonicalSettingKey(k string) string {
+	if mapped, ok := settingKeyAliases[k]; ok {
+		return mapped
+	}
+	return k
+}
+
 // handleAPISettings 读写结构化设置。
 //
-// 输入：GET 无参；PUT {"values":{"web.port":8720,...}}
-// 输出：GET {"schema":[{"key","kind"}],"values":{...},"rawConfigText":"..."}
+// 输入：GET 无参；PUT/POST {"values":{"web.port":8720,...}}（亦支持直接传通知布尔字段）
+// 输出：GET {"schema":[{"key","kind"}],"values":{...},"notify_transfer_complete":bool,"notify_android_progress":bool,"rawConfigText":"..."}
 // 预期：
 //   - schema 直接来自 config.Schema()，面板不需要手写键表
-//   - 缺省键不返回；PUT 只改提交的键，未知键返回 400
-//   - PUT 经 opts.MutateConfig 收敛：写盘与内存副本一步完成；
-//     成功后触发 opts.OnSettingsChanged，让并发数、日志级别、下载目录立即生效
+//   - 缺省键给真实默认值；PUT/POST 只改提交的键，未知键返回 400
+//   - 写入经 opts.MutateConfig 收敛：写盘与内存副本一步完成；
+//     成功后触发 opts.OnSettingsChanged，让并发数、日志级别、下载目录与通知开关立即生效
 func handleAPISettings(configPath string, opts Options) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		switch r.Method {
@@ -43,20 +57,39 @@ func handleAPISettings(configPath string, opts Options) http.HandlerFunc {
 				values[s.Key] = v
 			}
 			replyJSON(w, http.StatusOK, map[string]any{
-				"schema":        schema,
-				"values":        values,
-				"rawConfigText": string(raw),
+				"schema":                     schema,
+				"values":                     values,
+				"notify_transfer_complete":   parseBoolSetting(values["notify.notify_transfer_complete"]),
+				"notify_android_progress":    parseBoolSetting(values["notify.notify_android_progress"]),
+				"backfill_thumb_on_download": parseBoolSetting(values["downloads.backfill_thumb_on_download"]),
+				"rawConfigText":              string(raw),
 			})
-		case http.MethodPut:
+		case http.MethodPut, http.MethodPost:
 			var in struct {
-				Values map[string]any `json:"values"`
+				Values                  map[string]any `json:"values"`
+				NotifyTransferComplete  *bool          `json:"notify_transfer_complete"`
+				NotifyAndroidProgress   *bool          `json:"notify_android_progress"`
+				BackfillThumbOnDownload *bool          `json:"backfill_thumb_on_download"`
 			}
 			if !decodeBody(w, r, &in) {
 				return
 			}
+			updates := make(map[string]any, len(in.Values)+2)
+			for k, v := range in.Values {
+				updates[canonicalSettingKey(k)] = v
+			}
+			if in.NotifyTransferComplete != nil {
+				updates["notify.notify_transfer_complete"] = *in.NotifyTransferComplete
+			}
+			if in.NotifyAndroidProgress != nil {
+				updates["notify.notify_android_progress"] = *in.NotifyAndroidProgress
+			}
+			if in.BackfillThumbOnDownload != nil {
+				updates["downloads.backfill_thumb_on_download"] = *in.BackfillThumbOnDownload
+			}
 			// 走唯一写入口：写盘与内存副本同步，避免 App 按旧配置继续跑
 			mutate := func(p string) error {
-				for k, v := range in.Values {
+				for k, v := range updates {
 					if err := config.SetKey(p, k, valueString(v)); err != nil {
 						return err
 					}
@@ -72,7 +105,7 @@ func handleAPISettings(configPath string, opts Options) http.HandlerFunc {
 				replyJSONError(w, http.StatusBadRequest, err.Error())
 				return
 			}
-			// 现读最新配置广播出去：装配根借此即时应用并发数/日志级别并推送
+			// 现读最新配置广播出去：装配根借此即时应用并发数/日志级别/通知开关并推送
 			if opts.OnSettingsChanged != nil {
 				if cur, err := config.Load(configPath); err == nil {
 					opts.OnSettingsChanged(cur)
@@ -82,6 +115,15 @@ func handleAPISettings(configPath string, opts Options) http.HandlerFunc {
 		default:
 			replyJSONError(w, http.StatusMethodNotAllowed, i18n.T("err.web_method"))
 		}
+	}
+}
+
+func parseBoolSetting(v string) bool {
+	switch strings.ToLower(strings.TrimSpace(v)) {
+	case "true", "1", "on", "yes":
+		return true
+	default:
+		return false
 	}
 }
 
@@ -106,11 +148,19 @@ func parseConfigKeys(raw []byte) map[string]string {
 			continue
 		}
 		k = strings.TrimSpace(k)
-		if k == "" || section == "" {
+		if k == "" {
 			continue
 		}
-		val = stripSettingInlineComment(strings.TrimSpace(val))
-		out[section+"."+k] = strings.Trim(val, `"'`)
+		val = strings.Trim(stripSettingInlineComment(strings.TrimSpace(val)), `"'`)
+		if section == "" {
+			if mapped, ok := settingKeyAliases[k]; ok {
+				if _, exists := out[mapped]; !exists {
+					out[mapped] = val
+				}
+			}
+			continue
+		}
+		out[section+"."+k] = val
 	}
 	return out
 }

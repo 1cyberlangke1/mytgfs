@@ -65,6 +65,8 @@ export const platformCaps = {
   pickPaths: isAndroid,
   /** 频道头像用原生图片选择器（fd 直读，不复制到 cache） */
   coverPicker: isAndroid,
+  /** 移动端通知栏实时传输进度：仅安卓宿主支持 */
+  androidProgressNotification: isAndroid,
 } as const;
 
 // WailsJsBridge 是安卓宿主注入的 JavascriptInterface（window.mytgfsNative）。
@@ -97,4 +99,17 @@ export function exportNativeFile(path: string): boolean {
     throw new Error('native export unavailable');
   }
   return bridge.exportToDownloads(path) === true;
+}
+
+interface AndroidNotificationBridge {
+  requestNotificationPermission?: () => void;
+}
+
+// requestAndroidNotificationPermission 在安卓宿主首次开启通知开关时请求系统权限。
+export function requestAndroidNotificationPermission(): boolean {
+  if (typeof window === 'undefined') return false;
+  const bridge = (window as unknown as { mytgfsAndroid?: AndroidNotificationBridge }).mytgfsAndroid;
+  if (typeof bridge?.requestNotificationPermission !== 'function') return false;
+  bridge.requestNotificationPermission();
+  return true;
 }

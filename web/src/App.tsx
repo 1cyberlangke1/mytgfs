@@ -1,7 +1,7 @@
 import React, { Suspense, lazy, useEffect, useMemo, useRef, useState } from 'react';
 import { FolderTree, HardDriveDownload, LayoutDashboard, Moon, Monitor, Sliders, Smartphone, Sun } from 'lucide-react';
 import { motion } from 'motion/react';
-import type { DownloadItem, FileItem, Locale, NavTab, ThemeMode } from './types';
+import type { DownloadItem, FileItem, Locale, NavTab, SettingValue, ThemeMode } from './types';
 import { computeOverviewSummary } from './utils/fsLogic';
 import { loadShortcuts, saveShortcuts, type ShortcutMap } from './utils/shortcuts';
 import { mergeTransfers } from './utils/transfers';
@@ -75,11 +75,11 @@ export default function App() {
 
   const downloadsApi = useDownloads({ activeTab, t, locale, pushToast, dismissToast, setProblem, clearProblem, localPreview, setLocalPreview });
   const {
-    downloads, downloadTasks, downloadsDir, reloadDownloads, downloadedPreview,
+    downloads, downloadTasks, downloadsDir, reloadDownloads, syncDownloadTasks, downloadedPreview,
     startFileDownload, controlTask, removeFile, openDir, exportDir, previewDownloaded, openFile,
   } = downloadsApi;
 
-  const panel = usePanelData({ tRef, localeRef, setProblem, clearProblem, reloadDownloads });
+  const panel = usePanelData({ tRef, localeRef, setProblem, clearProblem, reloadDownloads, activeTab, syncDownloadTasks });
   const {
     volumes, files, filesLoading, settings, setSettings, caps, loginReady, connectionStatus,
     serverTransfers, serverQueue, setServerQueue, activeVolumeId, selectVolume, currentFolderId,
@@ -152,8 +152,29 @@ export default function App() {
   }, [activeVolumeId]);
 
   // handleSaveSettings 只提交卡片里的键，成功后本地合并，不再整页重拉
-  const handleSaveSettings = (values: Record<string, string>) =>
-    saveSettings(values).then(() => setSettings((prev) => ({ ...prev, values: { ...prev.values, ...values } })));
+  const handleSaveSettings = (values: Record<string, SettingValue>) =>
+    saveSettings(values).then(() =>
+      setSettings((prev) => {
+        const nextValues = { ...prev.values };
+        for (const [k, v] of Object.entries(values)) nextValues[k] = String(v);
+        return {
+          ...prev,
+          values: nextValues,
+          notify_transfer_complete:
+            'notify_transfer_complete' in values
+              ? values.notify_transfer_complete === true || values.notify_transfer_complete === 'true'
+              : prev.notify_transfer_complete,
+          notify_android_progress:
+            'notify_android_progress' in values
+              ? values.notify_android_progress === true || values.notify_android_progress === 'true'
+              : prev.notify_android_progress,
+          backfill_thumb_on_download:
+            'backfill_thumb_on_download' in values
+              ? values.backfill_thumb_on_download === true || values.backfill_thumb_on_download === 'true'
+              : prev.backfill_thumb_on_download,
+        };
+      })
+    );
 
   // handleRefresh 手动刷新状态、文件列表与下载任务
   const handleRefresh = async (): Promise<void> => {
@@ -324,6 +345,7 @@ export default function App() {
                     canAutostart={caps.autostart && platformCaps.autostart}
                     canUseShortcuts={platformCaps.shortcuts}
                     canSetDownloadsDir={platformCaps.downloadsDirConfigurable}
+                    canNotifyAndroidProgress={platformCaps.androidProgressNotification}
                     shortcuts={shortcuts}
                     onChangeShortcuts={handleChangeShortcuts}
                     onSaveSettings={handleSaveSettings}
