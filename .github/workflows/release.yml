@@ -249,7 +249,7 @@ jobs:
           key: go-android-build-${{ runner.os }}-${{ hashFiles('go.sum') }}
           restore-keys: |
             go-android-build-${{ runner.os }}-
-      - uses: gradle/actions/setup-gradle@v4
+      - uses: gradle/actions/setup-gradle@v6
       # 前端直接用 CI 那次的产物，不再 npm ci + vite build
       - name: 下载前端产物
         env:

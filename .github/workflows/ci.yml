@@ -305,7 +305,7 @@ jobs:
           restore-keys: |
             go-android-build-${{ runner.os }}-
       # Gradle 依赖与守护进程跨运行复用（Release 的 android job 用的是同一个 action）
-      - uses: gradle/actions/setup-gradle@v4
+      - uses: gradle/actions/setup-gradle@v6
       - name: 下载前端产物
         uses: actions/download-artifact@v8
         with:
