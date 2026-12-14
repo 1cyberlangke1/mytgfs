@@ -120,7 +120,7 @@ func TestFileWindowReads(t *testing.T) {
 		{name: "开头窗口", query: "?vol=demo&path=/clip.mp4&offset=0&length=5", status: 200, body: "hello"},
 		{name: "跨字节窗口", query: "?vol=demo&path=/clip.mp4&offset=6&length=5", status: 200, body: "world"},
 		{name: "请求长度超剩余即短读", query: "?vol=demo&path=/clip.mp4&offset=8&length=8", status: 200, body: "rld"},
-		{name: "偏移等于长度即 502", query: "?vol=demo&path=/clip.mp4&offset=11&length=1", status: 502},
+		{name: "偏移等于长度即 416", query: "?vol=demo&path=/clip.mp4&offset=11&length=1", status: 416},
 		{name: "长度为零", query: "?vol=demo&path=/clip.mp4&offset=0&length=0", status: 400},
 		{name: "负偏移", query: "?vol=demo&path=/clip.mp4&offset=-1&length=4", status: 400},
 		{name: "长度超上限", query: "?vol=demo&path=/clip.mp4&offset=0&length=8388609", status: 400},

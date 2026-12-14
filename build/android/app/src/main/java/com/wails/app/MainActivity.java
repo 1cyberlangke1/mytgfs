@@ -306,6 +306,86 @@ public class MainActivity extends AppCompatActivity {
                 new java.io.ByteArrayInputStream(data));
     }
 
+    // serveFileStreamed 以固定窗口流式返回整份 /api/file（200），避免大文件 OOM。
+    private WebResourceResponse serveFileStreamed(String path, String query, String mime, WebResourceRequest request) {
+        long total = -1;
+        byte[] meta = bridge.serveAsset(path + "/size?" + (query == null ? "" : query), "GET", "{}");
+        if (meta != null) {
+            try {
+                total = new JSONObject(new String(meta, "UTF-8")).optLong("size", -1);
+            } catch (Exception ignored) {
+            }
+        }
+        if (total < 0) {
+            return serveAPIGet(path, request);
+        }
+        java.util.Map<String, String> headers = new java.util.HashMap<>();
+        headers.put("Cache-Control", "no-cache");
+        headers.put("Content-Length", String.valueOf(total));
+        if (total == 0 || "HEAD".equals(request.getMethod())) {
+            return new WebResourceResponse(mime, null, 200, "OK", headers,
+                    new java.io.ByteArrayInputStream(new byte[0]));
+        }
+        return new WebResourceResponse(mime, null, 200, "OK", headers,
+                new WindowedFileInputStream(bridge, path, query, total));
+    }
+
+    private static final class WindowedFileInputStream extends InputStream {
+        private final WailsBridge bridge;
+        private final String basePath;
+        private final String query;
+        private final long total;
+        private long pos = 0;
+        private byte[] buf = new byte[0];
+        private int bufPos = 0;
+
+        WindowedFileInputStream(WailsBridge bridge, String basePath, String query, long total) {
+            this.bridge = bridge;
+            this.basePath = basePath;
+            this.query = query;
+            this.total = total;
+        }
+
+        private boolean fill() throws java.io.IOException {
+            if (pos >= total) {
+                return false;
+            }
+            long want = Math.min(MEDIA_WINDOW, total - pos);
+            String windowUrl = basePath + "/window?"
+                    + (query == null || query.isEmpty() ? "" : query + "&")
+                    + "offset=" + pos + "&length=" + want;
+            byte[] data = bridge.serveAsset(windowUrl, "GET", "{}");
+            if (data == null || data.length == 0) {
+                throw new java.io.IOException("window read failed at offset " + pos);
+            }
+            buf = data;
+            bufPos = 0;
+            return true;
+        }
+
+        @Override
+        public int read() throws java.io.IOException {
+            if (bufPos >= buf.length && !fill()) {
+                return -1;
+            }
+            pos++;
+            return buf[bufPos++] & 0xff;
+        }
+
+        @Override
+        public int read(byte[] b, int off, int len) throws java.io.IOException {
+            if (len == 0) return 0;
+            if (bufPos >= buf.length && !fill()) {
+                return -1;
+            }
+            int n = Math.min(len, buf.length - bufPos);
+            System.arraycopy(buf, bufPos, b, off, n);
+            bufPos += n;
+            pos += n;
+            return n;
+        }
+    }
+
     // serveMediaStream 给 /api/file 的 Range 请求返回 206 子范围。
     //
     // 输入：path 固定 "/api/file"；request 原始请求（Range/query）
@@ -322,10 +402,9 @@ public class MainActivity extends AppCompatActivity {
         if (range == null && request.getRequestHeaders() != null) {
             range = request.getRequestHeaders().get("range");
         }
-        // 没有 Range 的请求（<img>、直接下载）走整份返回：图片通常很小，
-        // 而伪造 206 会让浏览器把图片截断
+        // 没有 Range 的请求（<img>、直接下载）按窗口流式读取，避免大文件整份读入 byte[] 引发 OOM
         if (range == null) {
-            return serveAPIGet(path, request);
+            return serveFileStreamed(path, query, mime, request);
         }
 
         long total = -1;
@@ -824,10 +903,7 @@ public class MainActivity extends AppCompatActivity {
                     }
                 }
             }
-            if (results == null) {
-                // Fallback for pickers that report the result differently.
-                results = FileChooserParams.parseResult(resultCode, data);
-            }
+
             webViewFileChooserCallback.onReceiveValue(results);
             webViewFileChooserCallback = null;
             return;

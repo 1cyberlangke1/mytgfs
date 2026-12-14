@@ -70,7 +70,7 @@ func (rt *trayRuntime) mountLocal(name string, channelID int64) bool {
 	// 索引、存储、文件系统语义与文件管理统一由装配根给出
 	vf, oerr := rt.appRoot.OpenVolume(vctx, name, proxy)
 	if oerr != nil {
-		rt.lastMountErr = oerr
+		rt.setLastMountErr(oerr)
 		logging.Warn("log.index_open_failed", oerr)
 		vcancel()
 		rt.pushHub.Publish(push.TopicStatus)
@@ -146,13 +146,15 @@ func (rt *trayRuntime) attach(tv *trayVolume) bool {
 	}
 	api, perr := rt.getSharedAPI()
 	if perr != nil {
-		rt.lastMountErr = perr
+		rt.setLastMountErr(perr)
 		logging.Warn("tray.volume.open_failed", perr, tv.name)
 		rt.pushHub.Publish(push.TopicStatus)
 		return false
 	}
 	tv.proxy.Set(api)
+	tv.mu.Lock()
 	tv.differ = &tgsync.TelegramChannelDiffer{API: rt.client.API(), ChannelID: tv.chatID}
+	tv.mu.Unlock()
 
 	// 负数表示默认关闭；协程仍然常驻，托盘菜单打开后下一轮即可同步
 	// 挂载时现读配置：设置里改过间隔的新卷立即用新值
@@ -234,7 +236,7 @@ func (rt *trayRuntime) reconcileCore(force bool) {
 	if !force && shouldSkipTimedReconcile(rt.lastCfgLoaded, sigErr == nil, rt.lastCfgSig, sig, rt.allMounted()) {
 		return
 	}
-	rt.lastMountErr = nil
+	rt.setLastMountErr(nil)
 	cur, err := config.Load(rt.cfgPath)
 	if err != nil {
 		logging.Warn("log.volume_warn", err)
@@ -343,9 +345,7 @@ func (rt *trayRuntime) mountUntilAll(ctx context.Context) {
 			return
 		}
 		// 卷名 + 最近一次失败原因：只说「还在重试谁」会丢掉为什么
-		rt.reconcileMu.Lock()
-		cause := rt.lastMountErr
-		rt.reconcileMu.Unlock()
+		cause := rt.getLastMountErr()
 		logging.Warn("log.mount_retry", cause, rt.pendingVolumes())
 		timer := time.NewTimer(wait)
 		select {

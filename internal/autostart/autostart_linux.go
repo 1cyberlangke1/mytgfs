@@ -1,4 +1,4 @@
-//go:build linux
+//go:build linux && !android
 
 package autostart
 
@@ -85,6 +85,9 @@ func desktopEntry(exe string) string {
 	b.WriteString("Name=mytgfs\n")
 	b.WriteString("Comment=Telegram as a drive\n")
 	fmt.Fprintf(&b, "Exec=%s\n", desktopExec(Command(exe)))
+	if dir := filepath.Dir(exe); dir != "" && dir != "." {
+		fmt.Fprintf(&b, "Path=%s\n", dir)
+	}
 	b.WriteString("Terminal=false\n")
 	b.WriteString("X-GNOME-Autostart-enabled=true\n")
 	return b.String()

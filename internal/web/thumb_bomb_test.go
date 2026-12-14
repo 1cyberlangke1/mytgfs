@@ -45,7 +45,7 @@ func hugePNGHeader(w, h uint32) []byte {
 func TestGenerateThumbRejectsPixelBomb(t *testing.T) {
 	files := newWindowFiles(hugePNGHeader(20000, 20000)) // 4 亿像素 > thumbMaxPixels
 	req := httptest.NewRequest(http.MethodGet, "/clip.mp4", nil)
-	if got := generateThumb(req, files, "/clip.mp4", 128); got != nil {
+	if got := generateThumb(req.Context(), files, "/clip.mp4", 128); got != nil {
 		t.Fatalf("像素炸弹应返回 nil，实际得到 %d 字节", len(got))
 	}
 }
@@ -64,7 +64,7 @@ func TestGenerateThumbScalesSmallImage(t *testing.T) {
 	}
 	files := newWindowFiles(src.Bytes())
 	req := httptest.NewRequest(http.MethodGet, "/clip.mp4", nil)
-	got := generateThumb(req, files, "/clip.mp4", 8)
+	got := generateThumb(req.Context(), files, "/clip.mp4", 8)
 	if len(got) == 0 {
 		t.Fatal("合法小图应产出 JPEG")
 	}

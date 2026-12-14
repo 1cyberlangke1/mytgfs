@@ -26,7 +26,28 @@ func (rt *trayRuntime) openVolume(name string) {
 	rt.showWindow()
 	rt.win.SetURL(volumeURL(name))
 }
-func (rt *trayRuntime) buildMenu() *application.Menu {
+
+type volumeUsage struct {
+	name string
+	used int64
+}
+
+func (rt *trayRuntime) readVolumeUsages() []volumeUsage {
+	vs := rt.reg.Snapshot()
+	out := make([]volumeUsage, 0, len(vs))
+	for _, v := range vs {
+		used, uerr := v.idx.Used(rt.rootCtx)
+		if uerr != nil {
+			// 读库失败不冒充 0 字节：日志留痕，菜单文案退化成「未知」
+			logging.Warn("log.volume_warn", uerr, v.name)
+			used = -1
+		}
+		out = append(out, volumeUsage{name: v.name, used: used})
+	}
+	return out
+}
+
+func (rt *trayRuntime) buildMenu(usages []volumeUsage) *application.Menu {
 	menu := rt.wailsApp.NewMenu()
 	rt.stateMu.Lock()
 	text := rt.connText
@@ -34,19 +55,13 @@ func (rt *trayRuntime) buildMenu() *application.Menu {
 	rt.statusItem = menu.Add(text)
 	rt.statusItem.SetEnabled(false)
 
-	vs := rt.reg.Snapshot()
-	if len(vs) > 0 {
+	if len(usages) > 0 {
 		menu.AddSeparator()
 		// 每卷一项：名字 + 已用容量，点击直接打开该卷文件页
-		for _, v := range vs {
-			used, uerr := v.idx.Used(rt.rootCtx)
-			if uerr != nil {
-				// 读库失败不冒充 0 字节：日志留痕，菜单文案退化成「未知」
-				logging.Warn("log.volume_warn", uerr, v.name)
-				used = -1
-			}
-			menu.Add(volumeMenuLabel(v.name, used)).OnClick(func(*application.Context) {
-				rt.openVolume(v.name)
+		for _, u := range usages {
+			name := u.name
+			menu.Add(volumeMenuLabel(name, u.used)).OnClick(func(*application.Context) {
+				rt.openVolume(name)
 			})
 		}
 	}
@@ -72,9 +87,13 @@ func (rt *trayRuntime) buildMenu() *application.Menu {
 // 输出：无
 // 预期：先把新菜单交给托盘再销毁旧对象释放原生句柄；同一对象不销毁
 func (rt *trayRuntime) rebuildMenu() {
+	if rt.sysTray == nil {
+		return
+	}
+	usages := rt.readVolumeUsages()
 	rt.uiUpdate(func() {
 		old := rt.trayMenu
-		next := rt.buildMenu()
+		next := rt.buildMenu(usages)
 		rt.sysTray.SetMenu(next)
 		if old != nil && old != next {
 			old.Destroy()
@@ -195,7 +214,9 @@ func (rt *trayRuntime) startTooltipLoop() {
 		if text != last {
 			last = text
 			tip := text
-			rt.uiUpdate(func() { rt.sysTray.SetTooltip(tip) })
+			if rt.sysTray != nil {
+				rt.uiUpdate(func() { rt.sysTray.SetTooltip(tip) })
+			}
 		}
 		if want := tooltipInterval(active); want != interval {
 			interval = want

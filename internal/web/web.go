@@ -11,6 +11,7 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"time"
 
 	"mytgfs/internal/authsvc"
 	"mytgfs/internal/channel"
@@ -104,7 +105,7 @@ type Options struct {
 // 输出：http.Handler
 // 预期：与 ServeWith 使用同一套路由，不监听任何端口
 func NewHandler(configPath string, opts Options) http.Handler {
-	return wrapE2E(newMux(configPath, opts))
+	return wrapE2E(newMux(configPath, opts, true))
 }
 
 // ServeWith 在 addr 上提供面板，ctx 取消时优雅关闭。
@@ -127,11 +128,18 @@ func ServeWith(ctx context.Context, addr, configPath string, opts Options) error
 // 预期：--port 0 由调用方先绑定再报地址，避免「探测后关闭再重绑」被抢端口；
 // ctx 取消时优雅关闭
 func ServeListener(ctx context.Context, ln net.Listener, configPath string, opts Options) error {
-	rt := newMux(configPath, opts)
+	rt := newMux(configPath, opts, false)
 	defer rt.Close()
-	srv := &http.Server{Handler: wrapE2E(rt)}
+	cop := http.NewCrossOriginProtection()
+	srv := &http.Server{
+		Handler:           cop.Handler(wrapE2E(rt)),
+		ReadHeaderTimeout: 10 * time.Second,
+		BaseContext:       func(net.Listener) context.Context { return ctx },
+	}
 	context.AfterFunc(ctx, func() {
-		if err := srv.Shutdown(context.Background()); err != nil {
+		shutCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if err := srv.Shutdown(shutCtx); err != nil {
 			slog.Warn(i18n.T("log.web_shutdown_failed"), "err", err)
 		}
 	})
@@ -147,7 +155,7 @@ func ServeListener(ctx context.Context, ln net.Listener, configPath string, opts
 // 输入：configPath 配置文件路径；opts 面板能力
 // 输出：*router（写操作在注册点统一包上「成功即推送」）
 // 预期：所有 /api/* 路由先于 "/" 注册，前端路由不会吞掉接口
-func newMux(configPath string, opts Options) *router {
+func newMux(configPath string, opts Options, embedded bool) *router {
 	rt := newRouter(opts.Push)
 	api := newFilesAPI(opts.Files, opts.Volumes, opts.Stats, opts.ThumbDir)
 	// 旧版 flat 布局的缩略图残留按天清扫：新布局按卷分目录，旧文件自然衰减。
@@ -183,8 +191,8 @@ func newMux(configPath string, opts Options) *router {
 	rt.route("/api/downloads/open-file", handleAPIDownloadOpenFile(dl))
 	rt.route("/api/thumb", handleFileThumb(api))
 	rt.route("/api/vthumb", handleFileVideoThumb(opts.ThumbDir, opts.VideoThumb))
-	rt.route("/api/poster", handleAPIPoster(opts.ThumbDir))
-	rt.route("/api/cover", handleVolumeCover(opts.Cover))
+	rt.route("/api/poster", handleAPIPoster(opts.ThumbDir, embedded))
+	rt.route("/api/cover", handleVolumeCover(opts.Cover, embedded))
 	rt.route("/api/rebuild", handleAPIRebuild(opts))
 	rt.route("/api/volumes", handleAPIVolumes(opts))
 	rt.route("/api/volumes/attach", handleAPIAttachVolume(opts))
@@ -208,7 +216,7 @@ func newMux(configPath string, opts Options) *router {
 	})
 
 	// 分片上传会话（大文件续传）
-	up := newUploadAPI(opts.Files, opts.TempDir)
+	up := newUploadAPIWithMode(opts.Files, opts.TempDir, embedded)
 	rt.routeFunc("/api/upload/init", up.handleInit)
 	rt.routeFunc("/api/upload/chunk", up.handleChunk)
 	rt.routeFunc("/api/upload/thumb", up.handleThumb)

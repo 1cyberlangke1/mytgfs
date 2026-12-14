@@ -29,28 +29,30 @@ import (
 // 输出：无；src 有效时把 r.Body 换成文件句柄
 // 预期：src 缺失或不可读时保持 r.Body 不变，后续按原逻辑返回 400；
 // 路径必须是绝对路径且不含 NUL，避免被拼成任意特殊文件
-func bodyFromSrc(r *http.Request) {
+func bodyFromSrc(r *http.Request) func() {
+	noop := func() {}
 	src := r.URL.Query().Get("src")
 	if src == "" || strings.ContainsRune(src, 0) {
-		return
+		return noop
 	}
 	abs, err := filepath.Abs(src)
 	if err != nil || abs != src {
 		// 只接受调用方给出的绝对路径形态，不做相对路径解析
-		return
+		return noop
 	}
 	// 安卓原生选择器给的是 /proc/self/fd/N，直接 open 会被系统拦下，
 	// 统一走 openHostFile（Linux 上 dup 后包成文件）。
 	f, err := openHostFile(abs)
 	if err != nil {
-		return
+		return noop
 	}
 	st, err := f.Stat()
 	if err != nil || st.IsDir() {
 		f.Close()
-		return
+		return noop
 	}
 	r.Body = f
+	return func() { _ = f.Close() }
 }
 
 // CoverSource 是频道头像与标题的读写入口。
@@ -81,7 +83,8 @@ const maxCoverUpload = 16 << 20
 // 预期：
 //   - ETag 用 photo id，别人换头像后 URL 版本变化，浏览器不会吃旧缓存
 //   - POST 的 body 是原始图片字节（非 multipart），由 cover.SquareJPEG 归一
-func handleVolumeCover(covers CoverSource) http.HandlerFunc {
+func handleVolumeCover(covers CoverSource, allowHostSrc ...bool) http.HandlerFunc {
+	allowSrc := len(allowHostSrc) == 0 || allowHostSrc[0]
 	return func(w http.ResponseWriter, r *http.Request) {
 		if covers == nil {
 			http.Error(w, i18n.T("err.http_no_cover"), http.StatusNotImplemented)
@@ -96,7 +99,7 @@ func handleVolumeCover(covers CoverSource) http.HandlerFunc {
 		case http.MethodGet, http.MethodHead:
 			serveCover(w, r, covers, vol)
 		case http.MethodPost:
-			uploadCover(w, r, covers, vol)
+			uploadCover(w, r, covers, vol, allowSrc)
 		case http.MethodPut:
 			updateTitle(w, r, covers, vol)
 		default:
@@ -135,8 +138,10 @@ func serveCover(w http.ResponseWriter, r *http.Request, covers CoverSource, vol 
 // 输入：r.Body 原始图片字节
 // 输出：{"ok":true}；400 空体；413 超限；415 不是图片；502 Telegram 拒绝
 // 预期：先本地归一成 512×512 JPEG，Telegram 侧只会收到合规头像
-func uploadCover(w http.ResponseWriter, r *http.Request, covers CoverSource, vol string) {
-	bodyFromSrc(r)
+func uploadCover(w http.ResponseWriter, r *http.Request, covers CoverSource, vol string, allowSrc bool) {
+	if allowSrc {
+		defer bodyFromSrc(r)()
+	}
 	body := http.MaxBytesReader(w, r.Body, maxCoverUpload)
 	raw, err := io.ReadAll(body)
 	if err != nil {

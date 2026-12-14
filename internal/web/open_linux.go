@@ -7,5 +7,10 @@ package web
 import "os/exec"
 
 func openPath(dir string) error {
-	return exec.Command("xdg-open", dir).Start()
+	cmd := exec.Command("xdg-open", dir)
+	if err := cmd.Start(); err != nil {
+		return err
+	}
+	go func() { _ = cmd.Wait() }()
+	return nil
 }

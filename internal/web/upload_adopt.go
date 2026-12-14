@@ -76,7 +76,6 @@ func (u *uploadAPI) handleCommit(w http.ResponseWriter, r *http.Request) {
 	sha := hex.EncodeToString(s.sum.Sum(nil))
 	thumb := s.thumb
 	cerr := s.file.Close()
-	s.adopted = cerr == nil
 	s.mu.Unlock()
 	if cerr != nil {
 		u.drop(s.id)
@@ -85,7 +84,6 @@ func (u *uploadAPI) handleCommit(w http.ResponseWriter, r *http.Request) {
 	}
 	job, err := m.AdoptUpload(r.Context(), s.target, temp, done, sha, thumb)
 	if err != nil {
-		// 临时文件已交给后端：失败时保留给队列重试，不在会话里删
 		u.drop(s.id)
 		if thumb != "" {
 			_ = os.Remove(thumb)
@@ -93,8 +91,9 @@ func (u *uploadAPI) handleCommit(w http.ResponseWriter, r *http.Request) {
 		replyJSONError(w, http.StatusBadRequest, fmError(err))
 		return
 	}
-	// 缩略图所有权随任务转移，由上传执行体在成功后删除
+	// 入队成功后临时文件与缩略图所有权才交给文件后端
 	s.mu.Lock()
+	s.adopted = true
 	s.thumb = ""
 	s.mu.Unlock()
 	u.drop(s.id)
@@ -157,6 +156,10 @@ func (u *uploadAPI) handleAdopt(w http.ResponseWriter, r *http.Request) {
 		replyJSONError(w, http.StatusBadRequest, i18n.T("err.upload_bad_request"))
 		return
 	}
+	if !u.allowHostPaths && !isPathWithin(u.tmpDir, req.Path) {
+		replyJSONError(w, http.StatusBadRequest, i18n.T("err.upload_bad_request"))
+		return
+	}
 	// /proc/self/fd/N 只保证调用期间有效：先落一份到本层临时目录，
 	// 之后队列再慢慢上传。其它路径由调用方保证生命周期，直接接管。
 	src := req.Path
@@ -201,7 +204,7 @@ func (u *uploadAPI) handleAdopt(w http.ResponseWriter, r *http.Request) {
 		replyJSONError(w, http.StatusBadRequest, fmError(err))
 		return
 	}
-	thumb := acceptThumbPath(req.Thumb)
+	thumb := u.acceptThumb(req.Thumb)
 	job, err := m.AdoptUpload(r.Context(), target, src, st.Size(), sha, thumb)
 	if err != nil {
 		if thumb != "" {
@@ -385,6 +388,32 @@ func (u *uploadAPI) discard(s *uploadSession) bool {
 	_ = os.Remove(name)
 	if thumb != "" {
 		_ = os.Remove(thumb)
+	}
+	return true
+}
+
+// isPathWithin 判断 target 是否落在 root 目录树内（防穿越与符号链接逃逸）。
+func isPathWithin(root, target string) bool {
+	if root == "" || target == "" || !filepath.IsAbs(target) || strings.ContainsRune(target, 0) {
+		return false
+	}
+	absRoot, err := filepath.Abs(root)
+	if err != nil {
+		return false
+	}
+	absTarget, err := filepath.Abs(target)
+	if err != nil {
+		return false
+	}
+	if realRoot, err := filepath.EvalSymlinks(absRoot); err == nil {
+		absRoot = realRoot
+	}
+	if realTarget, err := filepath.EvalSymlinks(absTarget); err == nil {
+		absTarget = realTarget
+	}
+	rel, err := filepath.Rel(absRoot, absTarget)
+	if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return false
 	}
 	return true
 }

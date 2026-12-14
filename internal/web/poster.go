@@ -4,11 +4,16 @@ package web
 // /api/vthumb 优先返回这张封面，没有时再回落到 Telegram 缩略图。
 
 import (
+	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
 	"io"
 	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
+
+	"github.com/natefinch/atomic"
 
 	"mytgfs/internal/i18n"
 )
@@ -34,21 +39,28 @@ func safeVolumeDir(vol string) bool {
 	return true
 }
 
+// posterVersionKey 把版本参数规范化为可安全用于文件名的键。
+// 纯数字保持原样；空串回落 "0"；其它形式（如 RFC3339）取稳定短哈希。
+func posterVersionKey(v string) string {
+	if v == "" {
+		return "0"
+	}
+	if onlyDigits(v) {
+		return v
+	}
+	h := sha256.Sum256([]byte(v))
+	return hex.EncodeToString(h[:8])
+}
+
 // posterPath 返回浏览器封面缓存文件的路径。
 //
 // 布局：thumbs/<vol>/<路径哈希>-<版本>.jpg，分卷便于删卷整块清理；
-// v 只允许数字（它是修改时间），防路径注入。
+// 版本键经过规范化，防路径注入。
 func posterPath(dir, vol, p, v string) string {
 	if strings.TrimSpace(dir) == "" {
 		dir = "data/thumbs"
 	}
-	if v == "" {
-		v = "0"
-	}
-	if !onlyDigits(v) {
-		v = "0"
-	}
-	return filepath.Join(dir, vol, pathHash(vol, p)+"-"+v+".jpg")
+	return filepath.Join(dir, vol, pathHash(vol, p)+"-"+posterVersionKey(v)+".jpg")
 }
 
 // onlyDigits 判断字符串是否全是数字。
@@ -64,12 +76,18 @@ func onlyDigits(s string) bool {
 	return true
 }
 
+// isJPEGHeader 校验 JPEG 文件头魔数。
+func isJPEGHeader(b []byte) bool {
+	return len(b) >= 4 && b[0] == 0xFF && b[1] == 0xD8 && b[2] == 0xFF
+}
+
 // handleAPIPoster 保存浏览器抽出的视频封面。
 //
 // 输入：POST /api/poster?vol=&path=，body 为 JPEG
-// 输出：{"ok":true}；400 参数缺失/空体；413 超限
+// 输出：{"ok":true}；400 参数缺失/空体/非 JPEG；413 超限
 // 预期：只写本地缓存，不改索引与 Telegram
-func handleAPIPoster(dir string) http.HandlerFunc {
+func handleAPIPoster(dir string, allowHostSrc ...bool) http.HandlerFunc {
+	allowSrc := len(allowHostSrc) == 0 || allowHostSrc[0]
 	return func(w http.ResponseWriter, r *http.Request) {
 		if !requirePost(w, r) {
 			return
@@ -85,10 +103,12 @@ func handleAPIPoster(dir string) http.HandlerFunc {
 			replyJSONError(w, http.StatusBadRequest, i18n.T("err.http_bad_request"))
 			return
 		}
-		bodyFromSrc(r)
+		if allowSrc {
+			defer bodyFromSrc(r)()
+		}
 		body := http.MaxBytesReader(w, r.Body, maxPosterBytes)
 		data, err := io.ReadAll(body)
-		if err != nil || len(data) == 0 {
+		if err != nil || !isJPEGHeader(data) {
 			replyJSONError(w, http.StatusBadRequest, i18n.T("err.http_bad_request"))
 			return
 		}
@@ -97,7 +117,7 @@ func handleAPIPoster(dir string) http.HandlerFunc {
 			replyJSONError(w, http.StatusInternalServerError, i18n.T("err.http_bad_request"))
 			return
 		}
-		if err := os.WriteFile(target, data, 0o644); err != nil {
+		if err := atomic.WriteFile(target, bytes.NewReader(data)); err != nil {
 			replyJSONError(w, http.StatusInternalServerError, i18n.T("err.http_bad_request"))
 			return
 		}

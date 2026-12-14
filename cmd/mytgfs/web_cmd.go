@@ -183,10 +183,12 @@ func runWeb(args []string) {
 		differ := &tgsync.TelegramChannelDiffer{API: client.API(), ChannelID: wv.chatID}
 		vctx, vcancel := context.WithCancel(vsync)
 		done := make(chan struct{})
+		wv.mu.Lock()
 		wv.stop = func() { vcancel(); <-done }
+		wv.mu.Unlock()
 		vwg.Go(func() {
 			defer close(done)
-			trayapp.AutoSyncWhile(vctx, trayapp.StatusNotifier(pushHub), wv.idx, differ, wv.store, syncInterval, nil, syncOn, func() {
+			trayapp.AutoSyncWhile(vctx, trayapp.StatusNotifier(pushHub), wv.idx, differ, wv.store, syncInterval, &wv.mu, syncOn, func() {
 				// pts 推进＝频道有更新：头像缓存失效重建，事件驱动不轮询
 				coverProvider.InvalidateVolume(name)
 			}, func(err error) {
@@ -246,8 +248,12 @@ func runWeb(args []string) {
 			if !ok {
 				continue
 			}
-			if wv.stop != nil {
-				wv.stop() // 先停自动同步，避免并发使用已关闭的索引
+			wv.mu.Lock()
+			stop := wv.stop
+			wv.stop = nil
+			wv.mu.Unlock()
+			if stop != nil {
+				stop() // 先停自动同步，避免并发使用已关闭的索引
 			}
 			_ = wv.vf.Close() // 关队列与索引
 			reg.Delete(name)
@@ -366,7 +372,7 @@ func runWeb(args []string) {
 			},
 			// 列频道：getDialogs 只有 user 会话能做，走装配根开临时连接
 			Channels: func(ctx context.Context) ([]channel.Item, error) {
-				return app.New(cfg, app.Options{ConfigPath: cfgPath}).Channels(ctx)
+				return app.New(appRoot.Config(), app.Options{ConfigPath: cfgPath}).Channels(ctx)
 			},
 			// 卷用量：面板卷标签直接显示文件数与占用
 			Stats: func(name string) (int64, int64, bool) {
@@ -414,7 +420,9 @@ func runWeb(args []string) {
 				if !ok {
 					return nil, app.ErrVolumeNotFound{Name: name}
 				}
+				wv.mu.Lock()
 				n, rerr := appRoot.RebuildIndex(ctx, wv.idx, volume.NormalizeChatID(wv.vf.Volume.ChatID))
+				wv.mu.Unlock()
 				if rerr != nil {
 					return nil, rerr
 				}
@@ -474,10 +482,19 @@ func runWeb(args []string) {
 	if pool != nil {
 		pool()
 	}
-	vstop()
-	vwg.Wait()
+	for _, wv := range reg.Snapshot() {
+		wv.mu.Lock()
+		stop := wv.stop
+		wv.stop = nil
+		wv.mu.Unlock()
+		if stop != nil {
+			stop()
+		}
+	}
 	if err != nil && ctx.Err() == nil {
 		if !tgclient.IsAuthLost(err) {
+			vstop()
+			vwg.Wait()
 			fatal(err.Error())
 		}
 		netMu.Lock()
@@ -486,7 +503,10 @@ func runWeb(args []string) {
 		// 会话失效：面板仍可用本地索引，提示用户去面板重新登录
 		ui.Errf("%s\n", i18n.T("err.auth_lost_hint"))
 	}
-	if serr := <-serveErr; serr != nil {
+	serr := <-serveErr
+	vstop()
+	vwg.Wait()
+	if serr != nil {
 		fatal(serr.Error())
 	}
 	closeWebVolumes(reg.Snapshot())
@@ -503,6 +523,8 @@ type webVolume struct {
 	chatID int64
 	// attached 表示该卷已接线；由连接循环与对账在锁内写
 	attached bool
+	// mu 保护 stop 字段并串行化 AutoSyncWhile 与 Rebuild。
+	mu sync.Mutex
 	// stop 停掉该卷的自动同步协程并等它退出；删卷时先调它再关索引，
 	// 避免同步协程并发使用已关闭的库。未启动同步的卷为 nil。
 	stop func()

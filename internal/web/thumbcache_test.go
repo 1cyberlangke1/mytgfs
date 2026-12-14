@@ -88,8 +88,10 @@ func TestPosterPathSanitizesVersion(t *testing.T) {
 		t.Fatalf("evil 版本号应回落 0，不得越界: %s", evil)
 	}
 	zero := posterPath(dir, "demo", "/v.mp4", "0")
-	if evil != zero {
-		t.Fatalf("非法版本号应与 0 同路径: %s vs %s", evil, zero)
+	rfc1 := posterPath(dir, "demo", "/v.mp4", "2026-01-01T00:00:00Z")
+	rfc2 := posterPath(dir, "demo", "/v.mp4", "2026-01-02T00:00:00Z")
+	if filepath.Dir(rfc1) != filepath.Join(dir, "demo") || rfc1 == rfc2 || rfc1 == zero {
+		t.Fatalf("RFC3339 版本号应稳定区分: rfc1=%s rfc2=%s zero=%s", rfc1, rfc2, zero)
 	}
 	empty := posterPath(dir, "demo", "/v.mp4", "")
 	if empty != zero {

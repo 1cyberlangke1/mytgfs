@@ -70,10 +70,11 @@ type uploadSession struct {
 
 // uploadAPI 管理所有分片会话。
 type uploadAPI struct {
-	manager func(volume string) (fm.Files, bool)
-	tmpDir  string
-	mu      sync.Mutex
-	sess    map[string]*uploadSession
+	manager        func(volume string) (fm.Files, bool)
+	tmpDir         string
+	allowHostPaths bool
+	mu             sync.Mutex
+	sess           map[string]*uploadSession
 }
 
 // newUploadAPI 创建分片上传接口。
@@ -82,11 +83,15 @@ type uploadAPI struct {
 // 输出：*uploadAPI；manager 为 nil 时返回 nil
 // 预期：临时文件放进 tmpDir，异常中断的残留由 dav 的统一清扫处理
 func newUploadAPI(manager func(volume string) (fm.Files, bool), tmpDir string) *uploadAPI {
+	return newUploadAPIWithMode(manager, tmpDir, true)
+}
+
+func newUploadAPIWithMode(manager func(volume string) (fm.Files, bool), tmpDir string, allowHostPaths bool) *uploadAPI {
 	if manager == nil {
 		return nil
 	}
 	tmpDir = cmp.Or(tmpDir, os.TempDir())
-	return &uploadAPI{manager: manager, tmpDir: tmpDir, sess: map[string]*uploadSession{}}
+	return &uploadAPI{manager: manager, tmpDir: tmpDir, allowHostPaths: allowHostPaths, sess: map[string]*uploadSession{}}
 }
 
 // initRequest 是 /api/upload/init 的请求体。
@@ -279,6 +284,13 @@ func (u *uploadAPI) handleThumb(w http.ResponseWriter, r *http.Request) {
 // 输入：绝对路径（安卓侧写在 cache 里的小 JPEG）
 // 输出：可用路径；空串表示没有或不合格
 // 预期：读不到、超过 64KB、不是 JPEG 都丢弃；合格时所有权随任务交给执行体
+func (u *uploadAPI) acceptThumb(p string) string {
+	if !u.allowHostPaths && !isPathWithin(u.tmpDir, p) {
+		return ""
+	}
+	return acceptThumbPath(p)
+}
+
 func acceptThumbPath(p string) string {
 	if p == "" || !filepath.IsAbs(p) {
 		return ""

@@ -1,8 +1,10 @@
 package com.wails.app;
 
 import android.util.Log;
-import java.util.concurrent.ExecutorService;
-import java.util.concurrent.Executors;
+import java.util.concurrent.LinkedBlockingQueue;
+import java.util.concurrent.ThreadPoolExecutor;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import android.webkit.JavascriptInterface;
 import android.webkit.WebView;
 import com.wails.app.BuildConfig;
@@ -26,8 +28,25 @@ public class WailsJSBridge {
     private static final int THUMB_BUDGET_BYTES = 32 * 1024;
     private static final double THUMB_WORST_BPP = 2.5;
     private static final int THUMB_QUALITY = 55;
-    // Pooled threads avoid unbounded thread creation under high call volume.
-    private static final ExecutorService executor = Executors.newCachedThreadPool();
+    // Bounded pool avoids unbounded thread creation under high call volume.
+    private static final ThreadPoolExecutor executor = new ThreadPoolExecutor(
+            2, 4, 30L, TimeUnit.SECONDS,
+            new LinkedBlockingQueue<>(64),
+            new ThreadPoolExecutor.CallerRunsPolicy());
+    static {
+        executor.allowCoreThreadTimeOut(true);
+    }
+
+    private android.app.Activity getActivity() {
+        android.content.Context ctx = webView.getContext();
+        while (ctx instanceof android.content.ContextWrapper) {
+            if (ctx instanceof android.app.Activity) {
+                return (android.app.Activity) ctx;
+            }
+            ctx = ((android.content.ContextWrapper) ctx).getBaseContext();
+        }
+        return null;
+    }
 
     private final WailsBridge bridge;
     private final WebView webView;
@@ -199,21 +218,24 @@ public class WailsJSBridge {
 
     private String fileVol = "";
     private String fileDir = "/";
-    private boolean fileBusy = false;
+    private final AtomicBoolean fileBusy = new AtomicBoolean(false);
     private int fileOk = 0;
     private int fileFailed = 0;
 
     /** 打开系统文件选择器（可多选）；完成后回调 window._mytgfsFileImport(ok, failed)。 */
     @JavascriptInterface
     public void pickFileImport(String vol, String dir) {
-        if (fileBusy) return;
-        fileBusy = true;
+        if (!fileBusy.compareAndSet(false, true)) return;
         fileOk = 0;
         fileFailed = 0;
         fileVol = vol == null ? "" : vol;
         fileDir = (dir == null || dir.isEmpty()) ? "/" : dir;
         try {
-            android.app.Activity act = (android.app.Activity) webView.getContext();
+            android.app.Activity act = getActivity();
+            if (act == null) {
+                finishFileImport();
+                return;
+            }
             android.content.Intent intent = new android.content.Intent(
                     android.content.Intent.ACTION_OPEN_DOCUMENT);
             intent.addCategory(android.content.Intent.CATEGORY_OPENABLE);
@@ -268,7 +290,7 @@ public class WailsJSBridge {
     }
 
     private void finishFileImport() {
-        fileBusy = false;
+        fileBusy.set(false);
         final String js = "window._mytgfsFileImport && window._mytgfsFileImport("
                 + fileOk + "," + fileFailed + ");";
         webView.post(() -> webView.evaluateJavascript(js, null));
@@ -284,20 +306,23 @@ public class WailsJSBridge {
 
     private String folderVol = "";
     private String folderDir = "/";
-    private boolean folderBusy = false;
+    private final AtomicBoolean folderBusy = new AtomicBoolean(false);
     /** 失败项的相对路径，按出现顺序记录，结束时整份回传前端。 */
     private final java.util.List<String> folderFailedNames = new java.util.ArrayList<>();
 
     /** 打开系统目录选择器；完成后通过 window._mytgfsFolderImport(ok, failed) 回调。 */
     @JavascriptInterface
     public void pickFolderImport(String vol, String dir) {
-        if (folderBusy) return;
-        folderBusy = true;
+        if (!folderBusy.compareAndSet(false, true)) return;
         folderFailedNames.clear();
         folderVol = vol == null ? "" : vol;
         folderDir = (dir == null || dir.isEmpty()) ? "/" : dir;
         try {
-            android.app.Activity act = (android.app.Activity) webView.getContext();
+            android.app.Activity act = getActivity();
+            if (act == null) {
+                finishFolderImport(0);
+                return;
+            }
             android.content.Intent intent =
                     new android.content.Intent(android.content.Intent.ACTION_OPEN_DOCUMENT_TREE);
             intent.addFlags(android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION);
@@ -566,7 +591,7 @@ public class WailsJSBridge {
      *       数组用同样的 json 转义，避免文件名里的引号破坏脚本
      */
     private void finishFolderImport(int ok) {
-        folderBusy = false;
+        folderBusy.set(false);
         Log.i(TAG, "folder import done ok=" + ok + " failed=" + folderFailedNames.size());
         StringBuilder list = new StringBuilder("[");
         for (int i = 0; i < folderFailedNames.size(); i++) {
@@ -584,16 +609,19 @@ public class WailsJSBridge {
     public static final int COVER_PICK_REQUEST = 7005;
 
     private String coverVol = "";
-    private boolean coverBusy = false;
+    private final AtomicBoolean coverBusy = new AtomicBoolean(false);
 
     /** 打开系统图片选择器，选完直接把 fd 交给 Go 读。 */
     @JavascriptInterface
     public void pickCover(String vol) {
-        if (coverBusy) return;
-        coverBusy = true;
+        if (!coverBusy.compareAndSet(false, true)) return;
         coverVol = vol == null ? "" : vol;
         try {
-            android.app.Activity act = (android.app.Activity) webView.getContext();
+            android.app.Activity act = getActivity();
+            if (act == null) {
+                finishCover(false);
+                return;
+            }
             android.content.Intent intent = new android.content.Intent(
                     android.content.Intent.ACTION_OPEN_DOCUMENT);
             intent.addCategory(android.content.Intent.CATEGORY_OPENABLE);
@@ -618,7 +646,7 @@ public class WailsJSBridge {
                 if (pfd != null) {
                     String q = "?vol=" + enc(coverVol)
                             + "&src=" + enc("/proc/self/fd/" + pfd.getFd());
-                    ok = bridge.serveAsset("/api/cover" + q, "POST", "{}") != null;
+                    ok = postViaRuntime("/api/cover" + q, "");
                 }
             } catch (Exception e) {
                 Log.e(TAG, "cover upload failed", e);
@@ -628,7 +656,7 @@ public class WailsJSBridge {
     }
 
     private void finishCover(boolean ok) {
-        coverBusy = false;
+        coverBusy.set(false);
         final String js = "window._mytgfsCoverPicked && window._mytgfsCoverPicked("
                 + ok + ");";
         webView.post(() -> webView.evaluateJavascript(js, null));

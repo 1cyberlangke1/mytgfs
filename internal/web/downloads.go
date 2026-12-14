@@ -93,6 +93,7 @@ type downloadTask struct {
 	Err   string `json:"error,omitempty"`
 
 	cancel context.CancelFunc
+	dir    string
 	tmp    string
 	// stop 在旧协程真正退出后关闭：继续时先等它走完，避免两个协程同时写同一个临时文件
 	stop chan struct{}
@@ -148,6 +149,34 @@ func (d *downloadStore) Close() {
 		return
 	}
 	d.cancel()
+	if d.dirFn != nil {
+		if dir := d.dirFn(); dir != "" {
+			d.sweepTemp(dir, true)
+		}
+	}
+}
+
+// sweepTemp 清理下载目录里的 .mytgfs-dl-* 残片。
+func (d *downloadStore) sweepTemp(dir string, all bool) {
+	active := map[string]bool{}
+	if !all {
+		d.mu.Lock()
+		for _, t := range d.tasks {
+			if t.tmp != "" {
+				active[filepath.Clean(t.tmp)] = true
+			}
+		}
+		d.mu.Unlock()
+	}
+	matches, err := filepath.Glob(filepath.Join(dir, ".mytgfs-dl-*"))
+	if err != nil {
+		return
+	}
+	for _, m := range matches {
+		if !active[filepath.Clean(m)] {
+			_ = os.Remove(m)
+		}
+	}
 }
 
 // Dir 返回下载目录的绝对路径。
@@ -204,6 +233,9 @@ func (d *downloadStore) Start(vol, p string) (downloadTask, error) {
 	if d == nil || d.dirFn == nil || d.open == nil {
 		return downloadTask{}, errDownloadUnavailable
 	}
+	if d.base != nil && d.base.Err() != nil {
+		return downloadTask{}, errDownloadUnavailable
+	}
 	dir := d.dirFn()
 	if dir == "" {
 		return downloadTask{}, errDownloadUnavailable
@@ -227,6 +259,7 @@ func (d *downloadStore) Start(vol, p string) (downloadTask, error) {
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return downloadTask{}, err
 	}
+	d.sweepTemp(dir, false)
 	tmp, err := os.CreateTemp(dir, ".mytgfs-dl-*")
 	if err != nil {
 		return downloadTask{}, err
@@ -244,6 +277,7 @@ func (d *downloadStore) Start(vol, p string) (downloadTask, error) {
 		Path:  p,
 		Size:  info.Size,
 		State: downloadRunning,
+		dir:   dir,
 		tmp:   tmpName,
 	}
 	d.mu.Lock()
@@ -414,7 +448,7 @@ func (d *downloadStore) run(t *downloadTask) {
 		d.mu.Lock()
 		_, still := d.tasks[t.ID]
 		d.mu.Unlock()
-		if !still {
+		if !still || d.base.Err() != nil {
 			_ = os.Remove(t.tmp)
 		}
 	}()
@@ -444,6 +478,9 @@ func (d *downloadStore) run(t *downloadTask) {
 		return
 	}
 	defer src.Close()
+	if s, ok := src.(interface{ MarkStream() }); ok {
+		s.MarkStream()
+	}
 	if offset > 0 {
 		if _, err := src.Seek(offset, io.SeekStart); err != nil {
 			fail(err)
@@ -511,7 +548,15 @@ func (d *downloadStore) finalize(t *downloadTask) {
 		d.mu.Unlock()
 		return
 	}
-	target := d.uniquePath(t.Name)
+	dir := cmp.Or(t.dir, d.dirFn())
+	target, err := d.uniquePath(dir, t.Name)
+	if err != nil {
+		t.State = downloadFailed
+		t.Err = err.Error()
+		d.mu.Unlock()
+		d.notify()
+		return
+	}
 	if err := os.Rename(t.tmp, target); err != nil {
 		t.State = downloadFailed
 		t.Err = err.Error()
@@ -571,7 +616,7 @@ func (d *downloadStore) Remove(name string) error {
 	if d == nil || d.dirFn == nil {
 		return errDownloadUnavailable
 	}
-	if name == "" || name != filepath.Base(name) || strings.Contains(name, "..") {
+	if name == "" || name == "." || name != filepath.Base(name) || strings.Contains(name, "..") {
 		return errDownloadName
 	}
 	return os.Remove(filepath.Join(d.dirFn(), name))
@@ -597,18 +642,23 @@ func (d *downloadStore) Open() error {
 // 输入：name 期望文件名
 // 输出：完整路径；已存在时在扩展名前插入 " (n)"
 // 预期：保留扩展名，重名后缀从 1 递增，不覆盖已有文件
-func (d *downloadStore) uniquePath(name string) string {
-	dir := d.dirFn()
+func (d *downloadStore) uniquePath(dir, name string) (string, error) {
 	target := filepath.Join(dir, name)
-	if _, err := os.Stat(target); errors.Is(err, os.ErrNotExist) {
-		return target
+	if _, err := os.Stat(target); err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return target, nil
+		}
+		return "", err
 	}
 	ext := filepath.Ext(name)
 	base := strings.TrimSuffix(name, ext)
 	for i := 1; ; i++ {
 		cand := filepath.Join(dir, base+" ("+strconv.Itoa(i)+")"+ext)
-		if _, err := os.Stat(cand); errors.Is(err, os.ErrNotExist) {
-			return cand
+		if _, err := os.Stat(cand); err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				return cand, nil
+			}
+			return "", err
 		}
 	}
 }
@@ -670,7 +720,7 @@ func (d *downloadStore) Path(name string) (string, error) {
 	if d == nil || d.dirFn == nil {
 		return "", errDownloadUnavailable
 	}
-	if name == "" || name != filepath.Base(name) || strings.Contains(name, "..") {
+	if name == "" || name == "." || name != filepath.Base(name) || strings.Contains(name, "..") {
 		return "", errDownloadName
 	}
 	p := filepath.Join(d.dirFn(), name)

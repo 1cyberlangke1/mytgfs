@@ -88,7 +88,7 @@ type trayRuntime struct {
 	coverProvider *app.CoverProvider
 	client        *tgclient.Client
 
-	lastMountErr error
+	lastMountErr atomic.Pointer[error]
 
 	networkReady atomic.Bool
 	attachMu     sync.Mutex
@@ -196,11 +196,13 @@ func newTrayRuntime(opts Options, cfg config.Config, cfgPath string, key []byte)
 		rt.wg.Go(rt.scheduleDebugShow)
 	}
 
-	rt.sysTray = rt.wailsApp.SystemTray.New()
-	if runtime.GOOS == "windows" {
-		rt.sysTray.SetIcon(brand.ICO)
-	} else {
-		rt.sysTray.SetIcon(brand.PNG256)
+	if runtime.GOOS != "android" {
+		rt.sysTray = rt.wailsApp.SystemTray.New()
+		if runtime.GOOS == "windows" {
+			rt.sysTray.SetIcon(brand.ICO)
+		} else {
+			rt.sysTray.SetIcon(brand.PNG256)
+		}
 	}
 
 	rt.reg = app.NewVolumeRegistry[*trayVolume]()
@@ -325,6 +327,9 @@ func (rt *trayRuntime) setState(key string) {
 	rt.stateMu.Lock()
 	rt.connKey, rt.connText = key, text
 	rt.stateMu.Unlock()
+	if rt.sysTray == nil {
+		return
+	}
 	rt.uiUpdate(func() {
 		// 状态行更新：改 label 后对同一个 menu 调 SetMenu（Wails 官方 mutate 模式），
 		// 不新建菜单、不调用 rebuildMenu，避免打断右键弹菜单。
@@ -337,6 +342,22 @@ func (rt *trayRuntime) setState(key string) {
 		rt.sysTray.SetTooltip("mytgfs · " + text)
 	})
 }
+func (rt *trayRuntime) setLastMountErr(err error) {
+	if err == nil {
+		rt.lastMountErr.Store(nil)
+		return
+	}
+	rt.lastMountErr.Store(&err)
+}
+
+func (rt *trayRuntime) getLastMountErr() error {
+	p := rt.lastMountErr.Load()
+	if p == nil {
+		return nil
+	}
+	return *p
+}
+
 func (rt *trayRuntime) unmountAll() {
 	rt.mu.Lock()
 	cs := rt.cancels
@@ -395,7 +416,13 @@ func (rt *trayRuntime) buildPanel() http.Handler {
 			out := make([]map[string]any, 0, len(vs))
 			for _, v := range vs {
 				v.mu.Lock()
-				res, err := tgsync.SyncChannel(ctx, v.idx, v.differ, v.store, 100)
+				differ := v.differ
+				if differ == nil {
+					v.mu.Unlock()
+					out = append(out, map[string]any{"name": v.name, "error": i18n.T("tray.state.reconnecting")})
+					continue
+				}
+				res, err := tgsync.SyncChannel(ctx, v.idx, differ, v.store, 100)
 				v.mu.Unlock()
 				if err != nil {
 					out = append(out, map[string]any{"name": v.name, "error": err.Error()})
@@ -548,22 +575,28 @@ func (rt *trayRuntime) run() error {
 	// 连接循环：断网由 gotd 内部无限重连；Run 只在永久错误或 ctx 取消时返回
 	rt.wg.Go(rt.runClientLoop)
 
-	rt.sysTray.SetMenu(rt.buildMenu())
-	rt.sysTray.OnClick(func() {
-		rt.showWindow()
-	})
+	if rt.sysTray != nil {
+		rt.sysTray.SetMenu(rt.buildMenu(rt.readVolumeUsages()))
+		rt.sysTray.OnClick(func() {
+			rt.showWindow()
+		})
+	}
 
-	// 定期从配置文件对账：CLI 建卷、手编 config.toml 的外部改动自动被收编
-	rt.wg.Go(rt.startPeriodicReconcile)
+	if runtime.GOOS != "android" {
+		// 定期从配置文件对账：CLI 建卷、手编 config.toml 的外部改动自动被收编
+		rt.wg.Go(rt.startPeriodicReconcile)
 
-	// 托盘悬浮提示：自适应采样循环
-	rt.wg.Go(rt.startTooltipLoop)
+		// 托盘悬浮提示：自适应采样循环
+		rt.wg.Go(rt.startTooltipLoop)
+	}
 
 	// 主循环起来之后才能安全操作窗口与托盘对象
 	rt.wailsApp.Event.OnApplicationEvent(events.Common.ApplicationStarted, func(*application.ApplicationEvent) {
 		rt.ready.Store(true)
-		tip, _ := rt.tooltipText()
-		rt.sysTray.SetTooltip(tip)
+		if rt.sysTray != nil {
+			tip, _ := rt.tooltipText()
+			rt.sysTray.SetTooltip(tip)
+		}
 	})
 
 	// 先把配置里的卷按本地索引挂起来：面板首帧就有数据，不等 Telegram 建连
@@ -582,21 +615,19 @@ func (rt *trayRuntime) run() error {
 	})
 	defer unsubscribe()
 
-	if err := rt.wailsApp.Run(); err != nil {
-		return err
-	}
-
-	// 窗口退出后收尾：卸载卷、取消后台任务
-	rt.unmountAll()
-	rt.rootCancel()
-	done := make(chan struct{})
-	go func() {
-		rt.wg.Wait()
-		close(done)
+	defer func() {
+		rt.ready.Store(false)
+		rt.unmountAll()
+		rt.rootCancel()
+		done := make(chan struct{})
+		go func() {
+			rt.wg.Wait()
+			close(done)
+		}()
+		select {
+		case <-done:
+		case <-time.After(5 * time.Second):
+		}
 	}()
-	select {
-	case <-done:
-	case <-time.After(5 * time.Second):
-	}
-	return nil
+	return rt.wailsApp.Run()
 }

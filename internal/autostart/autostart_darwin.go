@@ -37,6 +37,9 @@ func Enable(exe string) error {
 	if err != nil {
 		return err
 	}
+	if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+		return err
+	}
 	return atomic.WriteFile(p, strings.NewReader(plistContent(exe)))
 }
 
@@ -87,6 +90,9 @@ func plistContent(exe string) string {
 		fmt.Fprintf(&b, "    <string>%s</string>\n", xmlEscape(a))
 	}
 	b.WriteString("  </array>\n")
+	if dir := filepath.Dir(exe); dir != "" && dir != "." {
+		fmt.Fprintf(&b, "  <key>WorkingDirectory</key>\n  <string>%s</string>\n", xmlEscape(dir))
+	}
 	b.WriteString("  <key>RunAtLoad</key>\n  <true/>\n")
 	b.WriteString("</dict>\n</plist>\n")
 	return b.String()

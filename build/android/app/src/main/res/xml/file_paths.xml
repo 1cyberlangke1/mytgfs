@@ -3,8 +3,7 @@
     <!-- Camera captures are written here and shared with the camera app via the
          FileProvider. -->
     <cache-path name="captures" path="captures/" />
-    <!-- Downloaded volume files live under filesDir; the chooser hands them to
-         other apps through a temporary read grant. -->
-    <files-path name="files" path="." />
-    <cache-path name="cache" path="." />
+    <!-- Downloaded volume files live under filesDir/data/downloads; the chooser
+         hands them to other apps through a temporary read grant. -->
+    <files-path name="downloads" path="data/downloads/" />
 </paths>

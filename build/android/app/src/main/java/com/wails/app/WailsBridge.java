@@ -151,6 +151,26 @@ public class WailsBridge {
      * Shutdown the native Go library
      */
     public void shutdown() {
+        pauseFeaturesForBackground();
+        if (tts != null) {
+            try {
+                tts.stop();
+                tts.shutdown();
+            } catch (Exception ignored) {
+            }
+            tts = null;
+        }
+        if (keyboardListener != null) {
+            mainHandler.post(() -> {
+                try {
+                    if (activity.getWindow() != null) {
+                        activity.getWindow().getDecorView().setOnApplyWindowInsetsListener(null);
+                    }
+                } catch (Exception ignored) {
+                }
+            });
+            keyboardListener = null;
+        }
         if (!initialized) {
             return;
         }
@@ -1439,10 +1459,28 @@ public class WailsBridge {
      * the chooser. This is the only way to hand a downloaded file to another
      * Android app; ACTION_VIEW with a file:// URI is rejected by the platform.
      */
+    private boolean isAllowedSandboxFile(File f) {
+        if (f == null || !f.isFile()) {
+            return false;
+        }
+        try {
+            String canon = f.getCanonicalPath();
+            String dlRoot = new File(activity.getFilesDir(), "data/downloads").getCanonicalPath() + File.separator;
+            String capRoot = new File(activity.getCacheDir(), "captures").getCanonicalPath() + File.separator;
+            return canon.startsWith(dlRoot) || canon.startsWith(capRoot);
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
     public void openFile(final String path) {
         mainHandler.post(() -> {
             try {
                 File f = new File(path);
+                if (!isAllowedSandboxFile(f)) {
+                    Log.w(TAG, "openFile: rejected path " + path);
+                    return;
+                }
                 String authority = activity.getPackageName() + ".fileprovider";
                 Uri uri = FileProvider.getUriForFile(activity, authority, f);
                 Intent view = new Intent(Intent.ACTION_VIEW);
@@ -1471,8 +1509,8 @@ public class WailsBridge {
             return false;
         }
         File f = new File(path);
-        if (!f.isFile()) {
-            Log.w(TAG, "exportToDownloads: not a file " + path);
+        if (!isAllowedSandboxFile(f)) {
+            Log.w(TAG, "exportToDownloads: rejected path " + path);
             return false;
         }
         ContentValues values = new ContentValues();
@@ -1487,6 +1525,7 @@ public class WailsBridge {
         try (java.io.InputStream in = new java.io.FileInputStream(f);
              java.io.OutputStream out = activity.getContentResolver().openOutputStream(item)) {
             if (out == null) {
+                deletePendingQuietly(item);
                 return false;
             }
             byte[] buf = new byte[1 << 16];
@@ -1499,6 +1538,7 @@ public class WailsBridge {
             activity.getContentResolver().update(item, done, null, null);
             return true;
         } catch (Exception e) {
+            deletePendingQuietly(item);
             Log.e(TAG, "exportToDownloads failed: " + path, e);
             return false;
         }
@@ -1522,6 +1562,13 @@ public class WailsBridge {
      * this process so the c-shared Go runtime is rebuilt from config.toml.
      * Android restarts the process for the pending activity.
      */
+    private void deletePendingQuietly(Uri item) {
+        try {
+            activity.getContentResolver().delete(item, null, null);
+        } catch (Exception ignored) {
+        }
+    }
+
     public void restartApp() {
         mainHandler.post(() -> {
             try {
@@ -1533,6 +1580,7 @@ public class WailsBridge {
             } catch (Exception e) {
                 Log.e(TAG, "restartApp failed", e);
             }
+            shutdown();
             android.os.Process.killProcess(android.os.Process.myPid());
         });
     }

@@ -39,6 +39,9 @@ func Enable(exe string) error {
 // 预期：本来就不存在时视为成功
 func Disable() error {
 	k, err := registry.OpenKey(registry.CURRENT_USER, runKey, registry.SET_VALUE)
+	if errors.Is(err, registry.ErrNotExist) {
+		return nil
+	}
 	if err != nil {
 		return err
 	}

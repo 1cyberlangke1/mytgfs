@@ -7,6 +7,7 @@ package web
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha1"
 	"crypto/sha256"
 	"encoding/hex"
@@ -19,8 +20,10 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
+	"time"
 
 	xdraw "golang.org/x/image/draw"
 
@@ -39,11 +42,28 @@ const (
 	thumbMaxSource = 16 << 20
 	// thumbMaxSide 缩略图最长边
 	thumbMaxSide = 320
-	// thumbMaxPixels 限制解码后的像素总数：高压缩比的 PNG 可以几 MB 解出上亿像素，
-	// 不设上限等于允许一张图把进程内存打满
-	thumbMaxPixels = 40_000_000
+	// thumbMaxPixelsDesktop 限制解码后的像素总数：高压缩比的 PNG 可以几 MB 解出上亿像素，
+	// 不设上限等于允许一张图把进程内存打满；Android 端内存更紧，降至 16M 像素
+	thumbMaxPixelsDesktop = 40_000_000
+	thumbMaxPixelsAndroid = 16_000_000
 	// thumbWorkers 是同时解码的图片数上限：并发太高时多张大图叠加同样会顶爆内存
-	thumbWorkers = 2
+	thumbWorkersDesktop = 2
+	thumbWorkersAndroid = 1
+)
+
+var (
+	thumbMaxPixels = func() int64 {
+		if runtime.GOOS == "android" {
+			return thumbMaxPixelsAndroid
+		}
+		return thumbMaxPixelsDesktop
+	}()
+	thumbWorkers = func() int {
+		if runtime.GOOS == "android" {
+			return thumbWorkersAndroid
+		}
+		return thumbWorkersDesktop
+	}()
 )
 
 // thumbExts 是允许生成缩略图的扩展名。
@@ -137,35 +157,45 @@ func (c *thumbCache) purgeEntry(vol, p string) int {
 // 预期：
 //   - 同一个 key 只允许一个生成者，其余调用者等它的结果
 //   - 同时解码数受 thumbWorkers 限制，避免多张大图叠加
-func (c *thumbCache) obtain(vol, p, key string, gen func() []byte) []byte {
+func (c *thumbCache) obtain(ctx context.Context, vol, p, key string, gen func(context.Context) []byte) []byte {
 	if b := c.load(vol, p, key); b != nil {
 		return b
 	}
 	c.mu.Lock()
 	if g, ok := c.inflight[key]; ok {
 		c.mu.Unlock()
-		<-g.done
-		return g.data
+		select {
+		case <-g.done:
+			return g.data
+		case <-ctx.Done():
+			return nil
+		}
 	}
 	g := &thumbGen{done: make(chan struct{})}
 	c.inflight[key] = g
 	c.mu.Unlock()
 
-	// sem 用闭包包住，生成过程中 panic 也不会漏放名额
-	b := func() []byte {
-		c.sem <- struct{}{}
-		defer func() { <-c.sem }()
-		return gen()
+	defer func() {
+		close(g.done)
+		c.mu.Lock()
+		delete(c.inflight, key)
+		c.mu.Unlock()
 	}()
+
+	select {
+	case c.sem <- struct{}{}:
+		defer func() { <-c.sem }()
+	case <-ctx.Done():
+		return nil
+	}
+
+	genCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+	defer cancel()
+	b := gen(genCtx)
 	if b != nil {
 		c.save(vol, p, key, b)
 	}
 	g.data = b
-	close(g.done)
-
-	c.mu.Lock()
-	delete(c.inflight, key)
-	c.mu.Unlock()
 	return b
 }
 
@@ -259,8 +289,8 @@ func handleFileThumb(api *filesAPI) http.HandlerFunc {
 
 		// 命中磁盘缓存直接返回；未命中时同一张图只生成一次，
 		// 其它请求等这一次结果，不同图片之间互不阻塞
-		b := api.thumbs.obtain(vol, p, key, func() []byte {
-			return generateThumb(r, m, p, thumbMaxSide)
+		b := api.thumbs.obtain(r.Context(), vol, p, key, func(ctx context.Context) []byte {
+			return generateThumb(ctx, m, p, thumbMaxSide)
 		})
 		if b == nil {
 			http.Error(w, i18n.T("err.http_decode_failed"), http.StatusUnsupportedMediaType)
@@ -274,8 +304,8 @@ func handleFileThumb(api *filesAPI) http.HandlerFunc {
 //
 // 输入：r 请求（用于 ctx）；m 文件后端；p 路径；side 最长边像素
 // 输出：JPEG 字节；解码或读取失败返回 nil
-func generateThumb(r *http.Request, m fm.Files, p string, side int) []byte {
-	f, err := m.Open(r.Context(), p)
+func generateThumb(ctx context.Context, m fm.Files, p string, side int) []byte {
+	f, err := m.Open(ctx, p)
 	if err != nil {
 		return nil
 	}
@@ -290,7 +320,7 @@ func generateThumb(r *http.Request, m fm.Files, p string, side int) []byte {
 	if cerr != nil {
 		return nil
 	}
-	if int64(cfg.Width)*int64(cfg.Height) > thumbMaxPixels {
+	if int64(cfg.Width)*int64(cfg.Height) > int64(thumbMaxPixels) {
 		return nil
 	}
 	if _, serr := f.Seek(0, io.SeekStart); serr != nil {
