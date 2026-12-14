@@ -97,6 +97,7 @@ jobs:
           echo "mod=$(go env GOMODCACHE)" >> "$GITHUB_OUTPUT"
           echo "build=$(go env GOCACHE)" >> "$GITHUB_OUTPUT"
           echo "bin=$(go env GOPATH)/bin" >> "$GITHUB_OUTPUT"
+          echo "goversion=$(go env GOVERSION)" >> "$GITHUB_OUTPUT"
       - name: 恢复 Go 模块缓存
         uses: actions/cache@v6
         with:
@@ -118,10 +119,11 @@ jobs:
       # 这里改为缓存下载的 deb，安装仍由 apt-get 真正执行。
       - name: 恢复 apt 下载缓存
         if: runner.os == 'Linux'
-        uses: actions/cache@v6
+        id: apt-cache
+        uses: actions/cache/restore@v6
         with:
           path: ~/apt-archives
-          key: apt-deb-${{ runner.os }}-${{ hashFiles('.github/workflows/ci.yml') }}
+          key: apt-deb-${{ runner.os }}-ubuntu2404-gtk4-webkit6-v1
           restore-keys: |
             apt-deb-${{ runner.os }}-
       - name: 安装 Linux 桌面依赖
@@ -136,6 +138,12 @@ jobs:
             libgtk-4-dev libwebkitgtk-6.0-dev libsoup-3.0-dev
           sudo rm -rf "$HOME/apt-archives/partial" "$HOME/apt-archives/lock"
           sudo ldconfig
+      - name: 保存 apt 下载缓存
+        if: runner.os == 'Linux' && steps.apt-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: ~/apt-archives
+          key: apt-deb-${{ runner.os }}-ubuntu2404-gtk4-webkit6-v1
       - name: 格式检查
         if: runner.os == 'Linux'
         run: |
@@ -164,7 +172,7 @@ jobs:
         uses: actions/cache@v6
         with:
           path: ${{ steps.goenv.outputs.bin }}/deadcode
-          key: deadcode-${{ runner.os }}-v0.52.0-${{ hashFiles('go.mod') }}
+          key: deadcode-${{ runner.os }}-v0.52.0-${{ steps.goenv.outputs.goversion }}
       - name: 死代码检查 (deadcode)
         if: runner.os == 'Linux'
         run: |
@@ -336,17 +344,36 @@ jobs:
         if: steps.preinstalled-ndk.outputs.found != 'true' && steps.ndk.outputs.cache-hit != 'true'
         run: |
           sdkmanager="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
-          yes | "$sdkmanager" --licenses > /dev/null
+          (set +o pipefail; yes | "$sdkmanager" --licenses > /dev/null)
           "$sdkmanager" "ndk;28.2.13676358"
       - name: 导出回退 NDK 路径
         if: steps.preinstalled-ndk.outputs.found != 'true'
         run: echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/28.2.13676358" >> "$GITHUB_ENV"
-      # 模拟器系统镜像有 GB 级，按 API + 架构做 key 缓存，命中就不用重新下载
-      - name: 恢复 Android 系统镜像
-        uses: actions/cache@v6
+      # 模拟器系统镜像有 GB 级，拆成 restore + 立即 save：
+      # 即使后续单测或 e2e 失败，下完的镜像也会立刻入缓存，不再重复下载。
+      - name: 恢复 Android 系统镜像缓存
+        id: sysimg-cache
+        uses: actions/cache/restore@v6
         with:
-          path: ${{ env.ANDROID_HOME }}/system-images
-          key: sysimg-api35-google_apis-x86_64-${{ runner.os }}
+          path: ${{ env.ANDROID_HOME }}/system-images/android-35/google_apis/x86_64
+          key: sysimg-api35-google_apis-x86_64-${{ runner.os }}-v1
+      - name: 准备 Android 系统镜像与模拟器
+        run: |
+          set -euo pipefail
+          sdkmanager="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          emulator_bin="$ANDROID_HOME/emulator/emulator"
+          sysimg_dir="$ANDROID_HOME/system-images/android-35/google_apis/x86_64"
+          if [ ! -d "$sysimg_dir" ] || [ ! -x "$emulator_bin" ]; then
+            (set +o pipefail; yes | "$sdkmanager" --licenses > /dev/null)
+            [ -x "$emulator_bin" ] || "$sdkmanager" "emulator"
+            [ -d "$sysimg_dir" ] || "$sdkmanager" "system-images;android-35;google_apis;x86_64"
+          fi
+      - name: 保存 Android 系统镜像缓存
+        if: steps.sysimg-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: ${{ env.ANDROID_HOME }}/system-images/android-35/google_apis/x86_64
+          key: sysimg-api35-google_apis-x86_64-${{ runner.os }}-v1
       # 模拟器要硬件加速，ubuntu runner 默认不允许普通用户访问 /dev/kvm
       - name: 启用 KVM
         run: |
@@ -356,25 +383,30 @@ jobs:
           sudo udevadm trigger --name-match=kvm
       # 在编译 libwails.so 与 Gradle 打包/lint 之前后台拉起 AVD 模拟器，
       # 让约 80s 的模拟器冷启动与构建完全重叠。
+      # ubuntu-24.04 上 avdmanager 默认写到 ~/.config/.android/avd，而 emulator 只查
+      # $ANDROID_AVD_HOME / ~/.android/avd，必须显式统一 ANDROID_USER_HOME 与 ANDROID_AVD_HOME。
       - name: 后台启动安卓模拟器（与构建重叠）
         run: |
           set -euo pipefail
-          sdkmanager="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          export ANDROID_USER_HOME="$HOME/.android"
+          export ANDROID_AVD_HOME="$HOME/.android/avd"
+          mkdir -p "$ANDROID_AVD_HOME"
+          echo "ANDROID_USER_HOME=$ANDROID_USER_HOME" >> "$GITHUB_ENV"
+          echo "ANDROID_AVD_HOME=$ANDROID_AVD_HOME" >> "$GITHUB_ENV"
           avdmanager="$ANDROID_HOME/cmdline-tools/latest/bin/avdmanager"
           emulator_bin="$ANDROID_HOME/emulator/emulator"
           adb_bin="$ANDROID_HOME/platform-tools/adb"
-          sysimg_dir="$ANDROID_HOME/system-images/android-35/google_apis/x86_64"
-          if [ ! -d "$sysimg_dir" ] || [ ! -x "$emulator_bin" ]; then
-            (set +o pipefail; yes | "$sdkmanager" --licenses > /dev/null)
-            [ -x "$emulator_bin" ] || "$sdkmanager" "emulator"
-            [ -d "$sysimg_dir" ] || "$sdkmanager" "system-images;android-35;google_apis;x86_64"
-          fi
           "$adb_bin" start-server
           dev_profile="pixel_6"
           "$avdmanager" list device -c 2>/dev/null | grep -qx "$dev_profile" || dev_profile="pixel"
           "$avdmanager" create avd --force -n test_avd \
             -k "system-images;android-35;google_apis;x86_64" \
             -d "$dev_profile" <<< "no"
+          if [ ! -f "$ANDROID_AVD_HOME/test_avd.ini" ]; then
+            echo "AVD 创建后未在 $ANDROID_AVD_HOME 找到 test_avd.ini：" >&2
+            ls -la "$ANDROID_AVD_HOME" >&2 || true
+            exit 1
+          fi
           nohup "$emulator_bin" -avd test_avd \
             -no-window -no-audio -no-boot-anim -no-snapshot \
             -gpu swiftshader_indirect -cores 2 -memory 2048 \
