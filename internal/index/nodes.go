@@ -34,6 +34,10 @@ CREATE TABLE IF NOT EXISTS nodes (
 );
 CREATE UNIQUE INDEX IF NOT EXISTS idx_nodes_name ON nodes(parent_id, name);
 CREATE INDEX IF NOT EXISTS idx_nodes_path ON nodes(path);
+CREATE INDEX IF NOT EXISTS idx_nodes_children ON nodes(parent_id, is_dir DESC, name);
+CREATE INDEX IF NOT EXISTS idx_nodes_content ON nodes(size, sha256) WHERE is_dir = 0;
+CREATE INDEX IF NOT EXISTS idx_nodes_doc ON nodes(document_id) WHERE is_dir = 0;
+CREATE INDEX IF NOT EXISTS idx_nodes_stats ON nodes(is_dir, size);
 `
 
 // Node 是一个文件或目录节点。
@@ -93,6 +97,15 @@ func (i *Index) ensureNodes(ctx context.Context) error {
 // nodeColumns 是节点查询的固定列顺序。
 const nodeColumns = `id, parent_id, name, is_dir, path, document_id, access_hash, file_reference, size, mtime, sha256, thumb`
 
+// nodeColumnsLight 是轻量节点查询的列顺序：去掉 file_reference 与 thumb 两个 BLOB 列。
+//
+// 输入：无
+// 输出：列清单常量
+// 预期：Children/Child/ListPrefix 的现有调用方只用标量字段（名字/大小/时间/ID/IsDir），
+// 不读这两个 BLOB；需要 BLOB 的调用方走 NodeByID/NodeByPath（全列）。轻量行返回的
+// Node.FileReference 与 Node.Thumb 恒为 nil，调用方不得把轻量结果当全量节点写回 PutNode。
+const nodeColumnsLight = `id, parent_id, name, is_dir, path, document_id, access_hash, size, mtime, sha256`
+
 // scanNode 把一行扫进 Node。
 // collectNodes 把查询结果逐行解析成节点列表。
 //
@@ -118,6 +131,37 @@ func scanNode(sc interface{ Scan(...any) error }) (Node, error) {
 		&n.DocumentID, &n.AccessHash, &n.FileReference, &n.Size, &n.Mtime, &n.Sha256, &n.Thumb)
 	n.IsDir = isDir != 0
 	return n, err
+}
+
+// scanNodeLight 把轻量列扫进 Node，FileReference 与 Thumb 保持 nil。
+//
+// 输入：sc 列顺序同 nodeColumnsLight 的行
+// 输出：标量字段完整的 Node；扫描出错时同时返回 error
+// 预期：与 scanNode 的区别只有列清单，见 nodeColumnsLight 的注释
+func scanNodeLight(sc interface{ Scan(...any) error }) (Node, error) {
+	var n Node
+	var isDir int
+	err := sc.Scan(&n.ID, &n.ParentID, &n.Name, &isDir, &n.Path,
+		&n.DocumentID, &n.AccessHash, &n.Size, &n.Mtime, &n.Sha256)
+	n.IsDir = isDir != 0
+	return n, err
+}
+
+// collectNodesLight 收集轻量查询结果，语义同 collectNodes。
+//
+// 输入：rows 已执行的轻量查询，列顺序同 nodeColumnsLight
+// 输出：按查询顺序排列的节点；FileReference 与 Thumb 为 nil
+// 预期：调用方负责 rows.Close()
+func collectNodesLight(rows *sql.Rows) ([]Node, error) {
+	var out []Node
+	for rows.Next() {
+		n, err := scanNodeLight(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, n)
+	}
+	return out, rows.Err()
 }
 
 // NodeByID 按节点消息号查询。
@@ -154,9 +198,13 @@ func (i *Index) NodeByPath(ctx context.Context, p string) (Node, bool, error) {
 }
 
 // Child 在父目录下按名字找直接子项。
+//
+// 输入：ctx；parentID 父目录消息号；name 直接子项名
+// 输出：轻量节点（FileReference 与 Thumb 为 nil，见 nodeColumnsLight）、是否存在、error
+// 预期：现有调用方只用 ID/IsDir 做存在性判定；需要 BLOB 时改用 NodeByID/NodeByPath
 func (i *Index) Child(ctx context.Context, parentID int, name string) (Node, bool, error) {
-	row := i.db.QueryRowContext(ctx, `SELECT `+nodeColumns+` FROM nodes WHERE parent_id = ? AND name = ?`, parentID, name)
-	n, err := scanNode(row)
+	row := i.db.QueryRowContext(ctx, `SELECT `+nodeColumnsLight+` FROM nodes WHERE parent_id = ? AND name = ?`, parentID, name)
+	n, err := scanNodeLight(row)
 	if errors.Is(err, sql.ErrNoRows) {
 		return Node{}, false, nil
 	}
@@ -169,15 +217,16 @@ func (i *Index) Child(ctx context.Context, parentID int, name string) (Node, boo
 // Children 列出父目录的直接子项，按目录优先、名字升序。
 //
 // 输入：ctx；parentID 父目录消息号（0 表示卷根）
-// 输出：直接子项
+// 输出：轻量直接子项（FileReference 与 Thumb 为 nil，见 nodeColumnsLight）
+// 预期：现有调用方只用条数或 Name/IsDir/Size/Mtime 渲染目录项，不读 BLOB 列
 func (i *Index) Children(ctx context.Context, parentID int) ([]Node, error) {
-	rows, err := i.db.QueryContext(ctx, `SELECT `+nodeColumns+`
+	rows, err := i.db.QueryContext(ctx, `SELECT `+nodeColumnsLight+`
 FROM nodes WHERE parent_id = ? ORDER BY is_dir DESC, name`, parentID)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-	return collectNodes(rows)
+	return collectNodesLight(rows)
 }
 
 // PutNode 写入或覆盖一个节点。
@@ -289,9 +338,10 @@ func (i *Index) MoveNode(ctx context.Context, id, newParent int, newName string)
 		if newPath == oldPath {
 			return nil
 		}
+		lo, hi := pathPrefixRange(oldPath + "/")
 		_, err := tx.ExecContext(ctx,
-			`UPDATE nodes SET path = ? || substr(path, ?) WHERE substr(path, 1, ?) = ?`,
-			newPath, len(oldPath)+1, len(oldPath)+1, oldPath+"/")
+			`UPDATE nodes SET path = ? || substr(path, ?) WHERE path >= ? AND path < ?`,
+			newPath, len(oldPath)+1, lo, hi)
 		return err
 	})
 	if err != nil {
@@ -441,18 +491,41 @@ func joinPath(parent, name string) string {
 	return parent + "/" + name
 }
 
+// subtreePrefix 返回 base 子树所有路径共有的前缀；根目录的前缀就是 "/"。
+//
+// 输入：已规整的绝对路径 base
+// 输出：非根为 base+"/"，根为 "/"
+// 预期：与 pathPrefixRange 配套，把「substr(path,1,len)=prefix」改写成范围谓词
+func subtreePrefix(base string) string {
+	if base == "/" {
+		return "/"
+	}
+	return base + "/"
+}
+
+// pathPrefixRange 把路径前缀改写成可命中 idx_nodes_path 的半开范围 [lo, hi)。
+//
+// 输入：以 "/" 结尾的前缀（见 subtreePrefix）
+// 输出：lo 为前缀本身，hi 为前缀最后一个字节加一（如 "/sub/" → "/sub0"）
+// 预期：所有以 prefix 开头的路径恰好落在 [lo, hi) 内；兄弟伪前缀（"/subway"）被上界排除。
+// 前缀最后一字节固定是 '/'，加一不会溢出到多字节字符边界之外。
+func pathPrefixRange(prefix string) (string, string) {
+	hi := []byte(prefix)
+	hi[len(hi)-1]++
+	return prefix, string(hi)
+}
+
 // cleanPath 规整成不带尾斜杠的绝对路径；根为 "/"。
 func cleanPath(p string) string {
 	p = strings.TrimSpace(p)
-	if p == "" || p == "/" {
+	if p == "" {
 		return "/"
 	}
 	if !strings.HasPrefix(p, "/") {
 		p = "/" + p
 	}
-	for strings.HasSuffix(p, "/") && p != "/" {
-		p = strings.TrimSuffix(p, "/")
-	}
+	// TrimRight 一次去掉全部尾斜杠；只剩斜杠时结果为空串，按根处理
+	p = strings.TrimRight(p, "/")
 	if p == "" {
 		return "/"
 	}

@@ -430,15 +430,11 @@ func Run(opts Options) error {
 				if !ok || v.idx == nil {
 					return 0, 0, false
 				}
-				files, ferr := v.idx.CountFiles(context.Background())
-				if ferr != nil {
+				st, serr := v.idx.Stats(context.Background())
+				if serr != nil {
 					return 0, 0, false
 				}
-				used, uerr := v.idx.Used(context.Background())
-				if uerr != nil {
-					return 0, 0, false
-				}
-				return int64(files), used, true
+				return int64(st.Files), st.Used, true
 			},
 			// 分片上传的临时文件统一按时间清扫
 			TempDir: datadir.Path("tmp"),
@@ -966,17 +962,12 @@ func Run(opts Options) error {
 		stateMu.Unlock()
 		lines := []string{st}
 		for _, v := range reg.Snapshot() {
-			// 只取文件条数：用 COUNT(*) 聚合，避免为一个 len 分配整层节点切片
-			files, ferr := v.idx.CountFiles(rootCtx)
-			if ferr != nil {
+			// 一次 Stats 聚合同时取文件条数与占用，避免两次 COUNT/SUM 往返
+			st, serr := v.idx.Stats(rootCtx)
+			if serr != nil {
 				continue
 			}
-			used, uerr := v.idx.Used(rootCtx)
-			if uerr != nil {
-				// 读库失败不冒充 0 字节：日志留痕，提示里容量显示「未知」
-				logging.Warn("log.volume_warn", uerr, v.name)
-				used = -1
-			}
+			files, used := st.Files, st.Used
 			if used < 0 {
 				lines = append(lines, fmt.Sprintf(i18n.T("tray.tip.vol_unknown"), v.name, files))
 			} else {

@@ -10,13 +10,14 @@ package queue
 // 并发模型：同一个卷严格串行（Telegram 单频道约 1 条消息/秒），不同卷互不阻塞。
 
 import (
+	"cmp"
 	"context"
 	"database/sql"
 	"errors"
 	"fmt"
 	"io"
 	"log/slog"
-	"sort"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -177,6 +178,9 @@ CREATE TABLE IF NOT EXISTS jobs (
 	updated_at INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_jobs_state ON jobs(state, id);
+CREATE INDEX IF NOT EXISTS idx_jobs_state_volume_kind ON jobs(state, volume, kind);
+CREATE INDEX IF NOT EXISTS idx_jobs_kind_state ON jobs(kind, state, id);
+CREATE INDEX IF NOT EXISTS idx_jobs_dedup ON jobs(volume, kind, name, state, id);
 `
 
 // Open 准备任务表，并把上次进程残留的 running 任务退回排队。
@@ -529,11 +533,9 @@ func (q *Queue) removeWaiter(id int64, ch chan struct{}) {
 	q.waitMu.Lock()
 	defer q.waitMu.Unlock()
 	list := q.waiters[id]
-	for i, c := range list {
-		if c == ch {
-			list = append(list[:i], list[i+1:]...)
-			break
-		}
+	// slices.Delete 同时清掉尾部残引用，通道不再被已释放的切片内存卡住
+	if i := slices.Index(list, ch); i >= 0 {
+		list = slices.Delete(list, i, i+1)
 	}
 	if len(list) == 0 {
 		delete(q.waiters, id)
@@ -697,7 +699,7 @@ WHERE state IN (?, ?, ?) ORDER BY id DESC LIMIT ?`,
 		it.Done, it.Size = q.progressOf(it.ID)
 		out = append(out, it)
 	}
-	sort.Slice(out, func(i, j int) bool { return out[i].ID > out[j].ID })
+	slices.SortFunc(out, func(a, b Item) int { return cmp.Compare(b.ID, a.ID) })
 	return out
 }
 

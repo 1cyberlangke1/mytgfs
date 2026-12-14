@@ -374,17 +374,12 @@ func runWeb(args []string) {
 				if !ok {
 					return 0, 0, false
 				}
-				files, ferr := v.idx.CountFiles(ctx)
-				if ferr != nil {
-					logging.Warn("log.volume_warn", ferr, name)
+				st, serr := v.idx.Stats(ctx)
+				if serr != nil {
+					logging.Warn("log.volume_warn", serr, name)
 					return 0, 0, false
 				}
-				used, uerr := v.idx.Used(ctx)
-				if uerr != nil {
-					logging.Warn("log.volume_warn", uerr, name)
-					return 0, 0, false
-				}
-				return int64(files), used, true
+				return int64(st.Files), st.Used, true
 			},
 			Push: pushHub,
 			// 分片上传的临时文件统一按时间清扫

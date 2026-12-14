@@ -237,12 +237,13 @@ func (i *Index) FindContent(ctx context.Context, dir string, size int64, sha str
 		return Node{}, false, nil
 	}
 	base := cleanPath(dir)
+	lo, hi := pathPrefixRange(subtreePrefix(base))
 	row := i.db.QueryRowContext(ctx, `
 SELECT `+nodeColumns+`
 FROM nodes
 WHERE is_dir = 0 AND size = ? AND sha256 = ?
-ORDER BY CASE WHEN path = ? OR substr(path, 1, ?) = ? THEN 0 ELSE 1 END, id DESC
-LIMIT 1`, size, sha, base, len(base)+1, base+"/")
+ORDER BY CASE WHEN path = ? OR (path >= ? AND path < ?) THEN 0 ELSE 1 END, id DESC
+LIMIT 1`, size, sha, base, lo, hi)
 	n, err := scanNode(row)
 	if errors.Is(err, sql.ErrNoRows) {
 		return Node{}, false, nil
@@ -263,11 +264,59 @@ func (i *Index) CountRefs(ctx context.Context, documentID int64) (int, error) {
 	return n, err
 }
 
+// Stats 是卷内节点的一次性聚合结果。
+type Stats struct {
+	// Files 是文件条数（is_dir = 0）。
+	Files int
+	// Dirs 是目录条数（is_dir <> 0）。
+	Dirs int
+	// Nodes 是节点总数（含目录），等于 Files + Dirs。
+	Nodes int
+	// Used 是所有文件大小合计（字节），不含目录 size。
+	Used int64
+}
+
+// Stats 一次聚合出文件数、目录数、节点总数与已用字节。
+//
+// 输入：ctx
+// 输出：聚合结果；error
+// 预期：单条 GROUP BY 查询走 idx_nodes_stats 覆盖索引（is_dir, size），
+// 调用方需要多项指标时只查一次，不再逐项 CountFiles+Used+CountNodes 往返。
+// 空卷时各行缺失，结果全为零值（不是错误）。
+func (i *Index) Stats(ctx context.Context) (Stats, error) {
+	rows, err := i.db.QueryContext(ctx, `
+SELECT is_dir, COUNT(*), COALESCE(SUM(size), 0) FROM nodes GROUP BY is_dir`)
+	if err != nil {
+		return Stats{}, err
+	}
+	defer rows.Close()
+	var st Stats
+	for rows.Next() {
+		var isDir, n int
+		var sum int64
+		if err := rows.Scan(&isDir, &n, &sum); err != nil {
+			return Stats{}, err
+		}
+		if isDir == 0 {
+			st.Files, st.Used = n, sum
+		} else {
+			st.Dirs = n
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return Stats{}, err
+	}
+	st.Nodes = st.Files + st.Dirs
+	return st, nil
+}
+
 // CountFiles 返回索引里的文件条数。
 func (i *Index) CountFiles(ctx context.Context) (int, error) {
-	var n int
-	err := i.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM nodes WHERE is_dir = 0`).Scan(&n)
-	return n, err
+	st, err := i.Stats(ctx)
+	if err != nil {
+		return 0, err
+	}
+	return st.Files, nil
 }
 
 // CountNodes 返回索引里的节点总数（含目录）。
@@ -277,16 +326,20 @@ func (i *Index) CountFiles(ctx context.Context) (int, error) {
 // 预期：用于判断「索引是否为空卷」——只有空目录的卷也算已有内容，
 // 不能因为 CountFiles 为 0 就在每次启动时全量重建
 func (i *Index) CountNodes(ctx context.Context) (int, error) {
-	var n int
-	err := i.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM nodes`).Scan(&n)
-	return n, err
+	st, err := i.Stats(ctx)
+	if err != nil {
+		return 0, err
+	}
+	return st.Nodes, nil
 }
 
 // Used 返回索引里所有文件大小合计。
 func (i *Index) Used(ctx context.Context) (int64, error) {
-	var n int64
-	err := i.db.QueryRowContext(ctx, `SELECT COALESCE(SUM(size), 0) FROM nodes WHERE is_dir = 0`).Scan(&n)
-	return n, err
+	st, err := i.Stats(ctx)
+	if err != nil {
+		return 0, err
+	}
+	return st.Used, nil
 }
 
 // defaultSearchLimit 是搜索默认返回的最大命中数。
@@ -319,9 +372,10 @@ func (i *Index) Search(ctx context.Context, dir, query string, limit int) ([]Sea
 WHERE lower(name) LIKE ? ESCAPE '\'
 ORDER BY is_dir DESC, path ASC LIMIT ?`, pattern, limit)
 	} else {
+		lo, hi := pathPrefixRange(subtreePrefix(base))
 		rows, err = i.db.QueryContext(ctx, cols+`
-WHERE substr(path, 1, ?) = ? AND lower(name) LIKE ? ESCAPE '\'
-ORDER BY is_dir DESC, path ASC LIMIT ?`, len(base)+1, base+"/", pattern, limit)
+WHERE path >= ? AND path < ? AND lower(name) LIKE ? ESCAPE '\'
+ORDER BY is_dir DESC, path ASC LIMIT ?`, lo, hi, pattern, limit)
 	}
 	if err != nil {
 		return nil, err
@@ -352,8 +406,9 @@ func escapeLike(s string) string {
 // ListPrefix 返回目录子树的全部节点（不含目录自己）。
 //
 // 输入：dir 目录路径
-// 输出：文件与目录节点，按路径升序
-// 预期：根目录 "/" 返回整棵树
+// 输出：轻量文件与目录节点（FileReference 与 Thumb 为 nil，见 nodeColumnsLight），按路径升序
+// 预期：根目录 "/" 返回整棵树；子树用 path 范围谓词命中 idx_nodes_path，
+// 与旧 substr 前缀匹配等价，但能走索引范围扫描而非全表过滤
 func (i *Index) ListPrefix(ctx context.Context, dir string) ([]Node, error) {
 	base := cleanPath(dir)
 	var (
@@ -361,16 +416,17 @@ func (i *Index) ListPrefix(ctx context.Context, dir string) ([]Node, error) {
 		err  error
 	)
 	if base == "/" {
-		rows, err = i.db.QueryContext(ctx, `SELECT `+nodeColumns+` FROM nodes ORDER BY path`)
+		rows, err = i.db.QueryContext(ctx, `SELECT `+nodeColumnsLight+` FROM nodes ORDER BY path`)
 	} else {
-		rows, err = i.db.QueryContext(ctx, `SELECT `+nodeColumns+`
-FROM nodes WHERE substr(path, 1, ?) = ? ORDER BY path`, len(base)+1, base+"/")
+		lo, hi := pathPrefixRange(subtreePrefix(base))
+		rows, err = i.db.QueryContext(ctx, `SELECT `+nodeColumnsLight+`
+FROM nodes WHERE path >= ? AND path < ? ORDER BY path`, lo, hi)
 	}
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-	return collectNodes(rows)
+	return collectNodesLight(rows)
 }
 
 // PathByMessageID 按消息号查路径。
