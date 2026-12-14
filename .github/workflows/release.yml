@@ -93,9 +93,11 @@ jobs:
             archive: tar.gz
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
+    env:
+      GOFLAGS: -modcacherw
     steps:
       - uses: actions/checkout@v7
-      # 前端产物由 ci 的 frontend job 构建并上传，这里直接复用，
+      # 前端产物由 ci 的 frontend-build job 构建并上传，这里直接复用，
       # 不再在每个平台重跑一次 npm ci + vite build。
       - name: 下载前端产物
         uses: actions/download-artifact@v8
@@ -143,6 +145,7 @@ jobs:
           sudo apt-get install -y --no-install-recommends \
             -o Dir::Cache::Archives="$HOME/apt-archives" \
             libgtk-4-dev libwebkitgtk-6.0-dev libsoup-3.0-dev
+          sudo rm -rf "$HOME/apt-archives/partial" "$HOME/apt-archives/lock"
           sudo ldconfig
       - name: 构建
         shell: bash
@@ -187,6 +190,11 @@ jobs:
         with:
           name: mytgfs-${{ matrix.platform }}-tar
           path: pkg/*.tar.gz
+      - name: 确保 Go 缓存目录可读
+        if: always() && runner.os == 'Linux'
+        run: |
+          mkdir -p "${{ steps.goenv.outputs.mod }}" "${{ steps.goenv.outputs.build }}"
+          chmod -R u+rwX "${{ steps.goenv.outputs.mod }}" "${{ steps.goenv.outputs.build }}" || true
 
   # 安卓 APK：真机是 arm64-v8a，模拟器用的 x86_64 包不对外发。
   # 签名的 4 项都从 Secrets 读（build/android/app/build.gradle 认这些环境变量）。
@@ -199,6 +207,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     env:
+      GOFLAGS: -modcacherw
       ANDROID_KEYSTORE_FILE: ${{ github.workspace }}/release.jks
       ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
       ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
@@ -213,7 +222,22 @@ jobs:
       - uses: actions/setup-go@v7
         with:
           go-version-file: go.mod
-          cache: true
+          cache: false
+      - name: 解析 Go 缓存目录
+        id: goenv
+        shell: bash
+        run: |
+          echo "mod=$(go env GOMODCACHE)" >> "$GITHUB_OUTPUT"
+          echo "build=$(go env GOCACHE)" >> "$GITHUB_OUTPUT"
+      - name: 恢复 Go 模块与编译缓存
+        uses: actions/cache@v6
+        with:
+          path: |
+            ${{ steps.goenv.outputs.mod }}
+            ${{ steps.goenv.outputs.build }}
+          key: go-android-${{ runner.os }}-${{ hashFiles('go.sum') }}
+          restore-keys: |
+            go-android-${{ runner.os }}-
       - uses: gradle/actions/setup-gradle@v4
       # 前端直接用 CI 那次的产物，不再 npm ci + vite build
       - name: 下载前端产物
@@ -262,6 +286,11 @@ jobs:
           name: mytgfs-android-arm64
           path: build/mytgfs-*-android-arm64-v8a.apk
           if-no-files-found: error
+      - name: 确保 Go 缓存目录可读
+        if: always()
+        run: |
+          mkdir -p "${{ steps.goenv.outputs.mod }}" "${{ steps.goenv.outputs.build }}"
+          chmod -R u+rwX "${{ steps.goenv.outputs.mod }}" "${{ steps.goenv.outputs.build }}" || true
 
   publish:
     needs: [build, android]

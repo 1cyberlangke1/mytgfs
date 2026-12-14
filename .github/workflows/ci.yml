@@ -12,18 +12,69 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  # 前端构建：只做 npm ci + vite build 并上传 web-dist，解除 build / android 对慢速检查的串行等待。
+  frontend-build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '24'
+          cache: 'npm'
+          cache-dependency-path: web/package-lock.json
+      - name: 安装前端依赖
+        working-directory: web
+        run: npm ci --no-audit --no-fund
+      - name: 构建前端
+        working-directory: web
+        run: npm run build
+      - name: 上传前端产物
+        uses: actions/upload-artifact@v7
+        with:
+          name: web-dist
+          path: web/dist
+          if-no-files-found: error
+
+  # 前端检查：与 Go 构建/安卓测试完全并发，不漏掉任何 lint、knip 或单元测试。
+  frontend-check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '24'
+          cache: 'npm'
+          cache-dependency-path: web/package-lock.json
+      - name: 安装前端依赖
+        working-directory: web
+        run: npm ci --no-audit --no-fund
+      - name: 类型检查与推送约束
+        working-directory: web
+        run: npm run lint
+      - name: 前端死代码检查 (knip)
+        working-directory: web
+        run: npx knip
+      - name: 前端单元测试
+        working-directory: web
+        run: npm test
+
   # 纯 Go 构建：不需要任何系统 SDK 或 CGO flags。
   # 三个平台都跑完整的 build / vet / test，平台差异（路径分隔符、注册表、
   # 托盘构建标签）由各自的 runner 验证。
-  # 前端产物由 frontend job 构建并上传，这里下载后嵌入二进制（dist 不入库）。
+  # 前端产物由 frontend-build job 构建并上传，这里下载后嵌入二进制（dist 不入库）。
   build:
-    needs: frontend
+    needs: frontend-build
     strategy:
       fail-fast: false
       matrix:
         os: [ubuntu-24.04, windows-latest, macos-latest]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
+    env:
+      # 让 GOMODCACHE 目录可写，避免 Linux 上只读权限导致 actions/cache 打包 tar 报错
+      GOFLAGS: -modcacherw
     steps:
       - uses: actions/checkout@v7
       - name: 下载前端产物
@@ -45,6 +96,7 @@ jobs:
         run: |
           echo "mod=$(go env GOMODCACHE)" >> "$GITHUB_OUTPUT"
           echo "build=$(go env GOCACHE)" >> "$GITHUB_OUTPUT"
+          echo "bin=$(go env GOPATH)/bin" >> "$GITHUB_OUTPUT"
       - name: 恢复 Go 模块与编译缓存
         uses: actions/cache@v6
         with:
@@ -76,19 +128,8 @@ jobs:
           sudo apt-get install -y --no-install-recommends \
             -o Dir::Cache::Archives="$HOME/apt-archives" \
             libgtk-4-dev libwebkitgtk-6.0-dev libsoup-3.0-dev
+          sudo rm -rf "$HOME/apt-archives/partial" "$HOME/apt-archives/lock"
           sudo ldconfig
-      # macOS 上 systray 需要 cgo，runner 自带 Xcode clang；Windows 纯 Go 无需 cgo。
-      - name: 构建
-        run: go build ./...
-      - name: 静态检查
-        run: go vet ./...
-      # 轻量构建：不带 web/tray，只用 -tags noweb 验证纯命令行版能编译。
-      - name: 构建纯命令行版
-        shell: bash
-        run: |
-          out=build/mytgfs-cli
-          if [ "$RUNNER_OS" = "Windows" ]; then out=$out.exe; fi
-          go build -tags noweb -o "$out" ./cmd/mytgfs
       - name: 格式检查
         if: runner.os == 'Linux'
         run: |
@@ -98,23 +139,45 @@ jobs:
             echo "$unformatted"
             exit 1
           fi
+      # 先跑静态检查再构建：vet 阶段会编译依赖并填充 GOCACHE，后续 go build 可直接复用
+      - name: 静态检查
+        run: go vet ./...
+      # macOS 上 systray 需要 cgo，runner 自带 Xcode clang；Windows 纯 Go 无需 cgo。
+      - name: 构建
+        run: go build ./...
+      # 轻量构建：不带 web/tray，只用 -tags noweb 验证纯命令行版能编译。
+      - name: 构建纯命令行版
+        shell: bash
+        run: |
+          out=build/mytgfs-cli
+          if [ "$RUNNER_OS" = "Windows" ]; then out=$out.exe; fi
+          go build -tags noweb -o "$out" ./cmd/mytgfs
+      - name: 恢复 deadcode 缓存
+        if: runner.os == 'Linux'
+        id: deadcode-cache
+        uses: actions/cache@v6
+        with:
+          path: ${{ steps.goenv.outputs.bin }}/deadcode
+          key: deadcode-${{ runner.os }}-v0.52.0-${{ hashFiles('go.mod') }}
       - name: 死代码检查 (deadcode)
         if: runner.os == 'Linux'
         run: |
-          go install golang.org/x/tools/cmd/deadcode@v0.52.0
+          if [ "${{ steps.deadcode-cache.outputs.cache-hit }}" != "true" ]; then
+            go install golang.org/x/tools/cmd/deadcode@v0.52.0
+          fi
           out=$(deadcode -test ./...)
           if [ -n "$out" ]; then
             echo "❌ 发现不可达死代码："
             echo "$out"
             exit 1
           fi
-      # Linux 额外开竞态检测与覆盖率；Windows/macOS 跑普通测试覆盖平台分支。
+      # Linux 额外开竞态检测与覆盖率；Windows/macOS 不上传覆盖率，省掉 -cover 插桩重编开销
       - name: 测试（竞态 + 覆盖率）
         if: runner.os == 'Linux'
         run: go test -count=1 -race -covermode=atomic -coverprofile=coverage.out ./...
       - name: 测试
         if: runner.os != 'Linux'
-        run: go test -count=1 ./... -cover
+        run: go test -count=1 ./...
       # 端到端：全部平台跑「网页版面板 + 系统 Chrome」这一路（headless CDP，三平台都能跑）。
       # Windows 另外跑一遍真实 Wails 桌面壳：CDP 是 Chromium 协议，只有 WebView2 能开调试端口。
       - name: 安装 Node（e2e 驱动）
@@ -145,47 +208,19 @@ jobs:
           name: coverage
           path: coverage.out
           if-no-files-found: error
-
-  # 前端：类型检查 + 构建，产物上传给 Go 构建嵌入（dist 不入库，每次构建现做）。
-  frontend:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 15
-    steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-node@v7
-        with:
-          node-version: '24'
-          cache: 'npm'
-          cache-dependency-path: web/package-lock.json
-      - name: 安装前端依赖
-        working-directory: web
-        run: npm ci --no-audit --no-fund
-      - name: 类型检查与推送约束
-        working-directory: web
-        run: npm run lint
-      - name: 前端死代码检查 (knip)
-        working-directory: web
-        run: npx knip
-      - name: 前端单元测试
-        working-directory: web
-        run: npm test
-      - name: 构建前端
-        working-directory: web
-        run: npm run build
-      - name: 上传前端产物
-        uses: actions/upload-artifact@v7
-        with:
-          name: web-dist
-          path: web/dist
-          if-no-files-found: error
+      - name: 确保 Go 缓存目录可读
+        if: always() && runner.os == 'Linux'
+        run: |
+          mkdir -p "${{ steps.goenv.outputs.mod }}" "${{ steps.goenv.outputs.build }}"
+          chmod -R u+rwX "${{ steps.goenv.outputs.mod }}" "${{ steps.goenv.outputs.build }}" || true
 
   # 安卓：编 e2e 包（假数据层），在 KVM 模拟器里跑同一套键盘用例。
   # CDP 走 adb 转发的 WebView devtools 套接字，断言与桌面壳完全一致。
   # 只跑 x86_64 镜像：宿主是 amd64，arm64 镜像只能软件模拟，慢到没意义。
   android:
     name: android (ubuntu-24.04, x86_64, e2e)
-    # 前端产物直接复用 frontend job 的 artifact，不在这里重跑 npm ci + vite build
-    needs: frontend
+    # 前端产物直接复用 frontend-build job 的 artifact，不在这里重跑 npm ci + vite build
+    needs: frontend-build
     # 同一账号下同时跑两个 KVM 模拟器会把 adb/CDP 拖到超时
     # （实测：master CI 与 tag Release 同时起模拟器，其中一个 Runtime.evaluate 超时）。
     # 全局并发组让后来的排队等前一个跑完，PR 与 master 之间也适用。
@@ -194,6 +229,8 @@ jobs:
       cancel-in-progress: false
     runs-on: ubuntu-24.04
     timeout-minutes: 60
+    env:
+      GOFLAGS: -modcacherw
     steps:
       - uses: actions/checkout@v7
       # AGP 8.7.3 支持到 JDK 21；JDK 25 会在 Gradle 配置阶段报不支持
@@ -201,15 +238,29 @@ jobs:
         with:
           distribution: temurin
           java-version: '21'
+      # e2e-keyboard.mjs 仅使用 Node 内置模块，无需缓存 web/node_modules
       - uses: actions/setup-node@v7
         with:
           node-version: '24'
-          cache: npm
-          cache-dependency-path: web/package-lock.json
       - uses: actions/setup-go@v7
         with:
           go-version-file: go.mod
-          cache: true
+          cache: false
+      - name: 解析 Go 缓存目录
+        id: goenv
+        shell: bash
+        run: |
+          echo "mod=$(go env GOMODCACHE)" >> "$GITHUB_OUTPUT"
+          echo "build=$(go env GOCACHE)" >> "$GITHUB_OUTPUT"
+      - name: 恢复 Go 模块与编译缓存
+        uses: actions/cache@v6
+        with:
+          path: |
+            ${{ steps.goenv.outputs.mod }}
+            ${{ steps.goenv.outputs.build }}
+          key: go-android-${{ runner.os }}-${{ hashFiles('go.sum') }}
+          restore-keys: |
+            go-android-${{ runner.os }}-
       # Gradle 依赖与守护进程跨运行复用（Release 的 android job 用的是同一个 action）
       - uses: gradle/actions/setup-gradle@v4
       - name: 下载前端产物
@@ -249,7 +300,7 @@ jobs:
       # lintVital 只在 release 构建里跑，debug 包（e2e 用）不触发，所以单独跑一次
       # release 的 lint 当质量门：error 级问题直接失败，warning 不拦。
       - name: 安卓 lint（release）
-        run: sh build/android/gradlew -p build/android lintRelease
+        run: sh build/android/gradlew -p build/android lintRelease --build-cache
       - name: 模拟器里跑键盘 e2e
         uses: reactivecircus/android-emulator-runner@v2
         with:
@@ -258,8 +309,13 @@ jobs:
           arch: x86_64
           profile: pixel_6
           disable-animations: true
-          emulator-options: -no-window -no-audio -no-boot-anim -gpu swiftshader_indirect
+          emulator-options: -no-window -no-audio -no-boot-anim -no-snapshot-save -gpu swiftshader_indirect
           script: node web/scripts/e2e-keyboard.mjs --target=android
+      - name: 确保 Go 缓存目录可读
+        if: always()
+        run: |
+          mkdir -p "${{ steps.goenv.outputs.mod }}" "${{ steps.goenv.outputs.build }}"
+          chmod -R u+rwX "${{ steps.goenv.outputs.mod }}" "${{ steps.goenv.outputs.build }}" || true
 
   # 漏洞扫描：只对「代码实际调用到」的漏洞报错；标准库漏洞随 go.mod 的 go 版本一起修。
   # Release 复用本工作流，因此这里失败会挡住发版。
