@@ -7,7 +7,7 @@
 // 预期：键盘操作不依赖真实几何布局（jsdom 没有布局），
 //       只覆盖列表内部的方向键/选择/快捷动作与文档级 Esc。
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { cleanup, render, screen, waitFor, within } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import type { FileItem, VolumeInfo } from '../types';
 import { DICTIONARY } from '../utils/i18n';
@@ -148,6 +148,7 @@ beforeEach(() => {
 // vitest 没开 globals，测试库不会自动卸载：手动清掉上一次的 DOM 与监听，
 // 否则上一个用例留下的 dialog[open] 会让 Esc 直接被吞掉
 afterEach(() => {
+  vi.useRealTimers();
   cleanup();
 });
 
@@ -230,26 +231,29 @@ describe('FilesView 键盘操作', () => {
     expect(input.value.length).toBeGreaterThan(0);
   });
 
-  it('搜索框输入后只保留匹配项，Esc 清空搜索并回到列表', async () => {
-    const user = userEvent.setup();
+  it('搜索框输入后只保留匹配项，Esc 清空搜索并回到列表', () => {
+    // 使用假时钟直接推进 200ms 搜索防抖，避免两次真实等待拖慢单测
+    vi.useFakeTimers();
     renderView();
 
     const search = document.querySelector<HTMLInputElement>('input[type="search"]');
     expect(search).not.toBeNull();
-    await user.click(search!);
-    await user.keyboard('clip');
-
-    await waitFor(() => {
-      const text = listContainer().textContent ?? '';
-      expect(text).toContain('clip.mp4');
-      expect(text).not.toContain('notes.txt');
+    search!.focus();
+    fireEvent.change(search!, { target: { value: 'clip' } });
+    act(() => {
+      vi.advanceTimersByTime(200);
     });
 
-    await user.keyboard('{Escape}');
+    const filteredText = listContainer().textContent ?? '';
+    expect(filteredText).toContain('clip.mp4');
+    expect(filteredText).not.toContain('notes.txt');
+
+    fireEvent.keyDown(search!, { key: 'Escape' });
     // 诊断：Esc 后输入框应被清空
     expect(search!.value).toBe('');
-    await waitFor(() => {
-      expect(listContainer().textContent ?? '').toContain('notes.txt');
+    act(() => {
+      vi.advanceTimersByTime(200);
     });
+    expect(listContainer().textContent ?? '').toContain('notes.txt');
   });
 });

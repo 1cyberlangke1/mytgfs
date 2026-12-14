@@ -34,6 +34,8 @@ export default defineConfig(() => {
     test: {
       // 纯函数单测跑在 node 环境；无需 DOM
       environment: 'node',
+      // 使用 threads 池替代 forks，保留完整模块隔离同时降低进程冷启动开销
+      pool: 'threads',
     },
   };
 });

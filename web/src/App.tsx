@@ -8,10 +8,6 @@ import { mergeTransfers } from './utils/transfers';
 import { platformCaps } from './platform';
 import { DICTIONARY, LOCALE_OPTIONS, getLocaleMeta, i18next, type Translations } from './utils/i18n';
 import { localFileURL, saveSettings } from './api';
-import { AccountCard, SettingsView } from './components/SettingsView';
-import { TextFileDialog } from './components/TextFileDialog';
-import { UploadPlanDialog } from './components/UploadPlanDialog';
-import { ConflictDialog } from './components/ConflictDialog';
 import { ProblemBanner } from './components/ProblemBanner';
 import { ToastStack } from './components/ToastStack';
 import { useInterruptibleViewSpring } from './components/ui';
@@ -28,11 +24,16 @@ import { useUploads } from './hooks/useUploads';
 import { usePanelData } from './hooks/usePanelData';
 import { useDesktopDrop } from './hooks/useDesktopDrop';
 
-// 按页签懒加载：切换页签时再取对应 chunk（首屏只带壳与概览之外的公共部分）
+// 按页签与弹窗懒加载：首屏只带壳与公共状态，减少初始主包解析体积
 const OverviewView = lazy(() => import('./components/OverviewView').then((m) => ({ default: m.OverviewView })));
 const FilesView = lazy(() => import('./components/FilesView').then((m) => ({ default: m.FilesView })));
+const SettingsView = lazy(() => import('./components/SettingsView').then((m) => ({ default: m.SettingsView })));
+const AccountCard = lazy(() => import('./components/settings/AccountCard').then((m) => ({ default: m.AccountCard })));
 const DownloadsView = lazy(() => import('./components/DownloadsView').then((m) => ({ default: m.DownloadsView })));
 const FilePreviewModal = lazy(() => import('./components/FilePreviewModal').then((m) => ({ default: m.FilePreviewModal })));
+const UploadPlanDialog = lazy(() => import('./components/UploadPlanDialog').then((m) => ({ default: m.UploadPlanDialog })));
+const ConflictDialog = lazy(() => import('./components/ConflictDialog').then((m) => ({ default: m.ConflictDialog })));
+const TextFileDialog = lazy(() => import('./components/TextFileDialog').then((m) => ({ default: m.TextFileDialog })));
 
 export default function App() {
   const [activeTab, setActiveTab] = useState<NavTab>(() => {
@@ -386,18 +387,17 @@ export default function App() {
             actionLabel={t.downloads.openBtn}
           />
         )}
+        {/* 上传前清单：确认之前不发任何请求，移除的文件直接作废 */}
+        {stagedUploads.length > 0 && (
+          <UploadPlanDialog t={t} locale={locale} items={stagedUploads} onConfirm={handleConfirmUpload} onCancel={handleCancelUploadPlan} />
+        )}
+        {/* 同名冲突：确认处理后才会真正入队 */}
+        {pendingConflicts !== null && (
+          <ConflictDialog t={t} items={pendingConflicts.items} conflicts={pendingConflicts.conflicts} onConfirm={handleResolveConflicts} onCancel={handleCancelConflicts} />
+        )}
+        {/* 新建文本：保存后走普通上传清单 */}
+        {textDraft !== null && <TextFileDialog t={t} initialText={textDraft.initial} onSave={handleTextFileSave} onClose={() => setTextDraft(null)} />}
       </Suspense>
-
-      {/* 上传前清单：确认之前不发任何请求，移除的文件直接作废 */}
-      {stagedUploads.length > 0 && <UploadPlanDialog t={t} locale={locale} items={stagedUploads} onConfirm={handleConfirmUpload} onCancel={handleCancelUploadPlan} />}
-
-      {/* 同名冲突：确认处理后才会真正入队 */}
-      {pendingConflicts !== null && (
-        <ConflictDialog t={t} items={pendingConflicts.items} conflicts={pendingConflicts.conflicts} onConfirm={handleResolveConflicts} onCancel={handleCancelConflicts} />
-      )}
-
-      {/* 新建文本：保存后走普通上传清单 */}
-      {textDraft !== null && <TextFileDialog t={t} initialText={textDraft.initial} onSave={handleTextFileSave} onClose={() => setTextDraft(null)} />}
 
       <ToastStack
         toasts={toasts}

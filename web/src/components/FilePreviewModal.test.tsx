@@ -179,12 +179,20 @@ describe('inlinePreviewBlocked', () => {
 });
 
 describe('FilePreviewModal 底部固定操作栏', () => {
+  let pauseSpy: ReturnType<typeof vi.spyOn>;
+  let loadSpy: ReturnType<typeof vi.spyOn>;
+
   beforeEach(() => {
     installDialogShim();
+    // jsdom 未实现 HTMLMediaElement.pause/load，卸载 audio 元素时会打印未实现告警
+    pauseSpy = vi.spyOn(HTMLMediaElement.prototype, 'pause').mockImplementation(() => {});
+    loadSpy = vi.spyOn(HTMLMediaElement.prototype, 'load').mockImplementation(() => {});
   });
 
   afterEach(() => {
     cleanup();
+    pauseSpy.mockRestore();
+    loadSpy.mockRestore();
   });
 
   it('渲染固定底栏且包含关闭与下载按钮', () => {
