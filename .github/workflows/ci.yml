@@ -238,8 +238,11 @@ jobs:
       - name: 确保 Go 缓存目录可读
         if: always() && runner.os == 'Linux'
         run: |
-          mkdir -p "${{ steps.goenv.outputs.mod }}" "${{ steps.goenv.outputs.build }}"
-          chmod -R u+rwX "${{ steps.goenv.outputs.mod }}" "${{ steps.goenv.outputs.build }}" || true
+          for d in "${{ steps.goenv.outputs.mod }}" "${{ steps.goenv.outputs.build }}"; do
+            [ -n "$d" ] || continue
+            mkdir -p "$d"
+            chmod -R u+rwX "$d" || true
+          done
 
   # 安卓：编 e2e 包（假数据层），在 KVM 模拟器里跑同一套键盘用例。
   # CDP 走 adb 转发的 WebView devtools 套接字，断言与桌面壳完全一致。
@@ -445,8 +448,11 @@ jobs:
       - name: 确保 Go 缓存目录可读
         if: always() && runner.os == 'Linux'
         run: |
-          mkdir -p "${{ steps.goenv.outputs.mod }}" "${{ steps.goenv.outputs.build }}"
-          chmod -R u+rwX "${{ steps.goenv.outputs.mod }}" "${{ steps.goenv.outputs.build }}" || true
+          for d in "${{ steps.goenv.outputs.mod }}" "${{ steps.goenv.outputs.build }}"; do
+            [ -n "$d" ] || continue
+            mkdir -p "$d"
+            chmod -R u+rwX "$d" || true
+          done
 
   # 漏洞扫描：只对「代码实际调用到」的漏洞报错；标准库漏洞随 go.mod 的 go 版本一起修。
   # Release 复用本工作流，因此这里失败会挡住发版。
