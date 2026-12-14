@@ -15,8 +15,8 @@ const driverName = "sqlite"
 // dsnFor 把索引文件路径拼成 modernc 认识的 DSN。
 //
 // 输入：文件路径（可为相对路径，Windows 盘符原样保留）
-// 输出：路径本身加两个 _pragma 查询参数
-// 预期：modernc 直接按路径打开，参数部分由它自己解析
+// 输出：路径本身加 _pragma 查询参数（WAL、忙等、同步、缓存、自动检查点）
+// 预期：modernc 直接按路径打开，参数部分由它自己解析；与安卓驱动保持参数一致
 func dsnFor(path string) string {
-	return path + "?_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)"
+	return path + "?_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)&_pragma=synchronous(NORMAL)&_pragma=cache_size(-2000)&_pragma=wal_autocheckpoint(500)"
 }

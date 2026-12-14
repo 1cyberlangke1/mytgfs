@@ -10,6 +10,7 @@ import (
 	"database/sql"
 	"errors"
 	"strings"
+	"time"
 )
 
 // SearchHit 是递归搜索命中的一条记录。
@@ -32,6 +33,8 @@ const MetaKeyChannelID = "channel_id"
 // Index 是本地 SQLite 物化索引。
 type Index struct {
 	db *sql.DB
+	// isFile 标记是否为文件库；内存库每连接独立且无 WAL 文件，关闭时无需检查点。
+	isFile bool
 }
 
 // schema 是索引里与节点无关的表。
@@ -59,6 +62,11 @@ CREATE TABLE IF NOT EXISTS pending_done (
 `
 
 // Open 打开或创建索引文件。
+//
+// 输入：path 为文件路径或 ":memory:"
+// 输出：已建表并完成节点表初始化的索引句柄；失败返回 error
+// 预期：文件库走连接池上限 4、空闲 1、空闲存活 2 分钟（WASM 每连接独立线性内存，
+// 少留空闲连接省内存）；内存库限单连接保证同一逻辑库
 func Open(path string) (*Index, error) {
 	dsn := path
 	if path != ":memory:" {
@@ -71,12 +79,16 @@ func Open(path string) (*Index, error) {
 	if path == ":memory:" {
 		// 内存库每个连接独立，限制单连接保证同一个库
 		db.SetMaxOpenConns(1)
+	} else {
+		db.SetMaxOpenConns(4)
+		db.SetMaxIdleConns(1)
+		db.SetConnMaxIdleTime(2 * time.Minute)
 	}
 	if _, err := db.Exec(schema); err != nil {
 		db.Close()
 		return nil, err
 	}
-	idx := &Index{db: db}
+	idx := &Index{db: db, isFile: path != ":memory:"}
 	if err := idx.ensureNodes(context.Background()); err != nil {
 		db.Close()
 		return nil, err
@@ -134,7 +146,17 @@ func (i *Index) ListPending(ctx context.Context) ([]PendingUpload, error) {
 }
 
 // Close 关闭索引。
-func (i *Index) Close() error { return i.db.Close() }
+//
+// 输入：无
+// 输出：底层连接池关闭的 error
+// 预期：文件库关闭前先尽力执行 wal_checkpoint(TRUNCATE) 并忽略其错误，
+// 把 WAL 截断回收，避免退出后遗留大体积 -wal 文件；检查点失败不阻断关闭
+func (i *Index) Close() error {
+	if i.isFile {
+		_, _ = i.db.ExecContext(context.Background(), `PRAGMA wal_checkpoint(TRUNCATE)`)
+	}
+	return i.db.Close()
+}
 
 // DB 返回底层连接，供同一进程内的持久化队列共用。
 //
