@@ -209,8 +209,13 @@ func (rt *trayRuntime) startTooltipLoop() {
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
 	last := ""
+	wasActive := false
 	for {
 		text, active := rt.tooltipText()
+		if !active && (wasActive || !rt.winVisible.Load()) {
+			rt.pruneIdleCaches()
+		}
+		wasActive = active
 		if text != last {
 			last = text
 			tip := text

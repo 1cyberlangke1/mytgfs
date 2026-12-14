@@ -8,6 +8,8 @@ import (
 	"strings"
 	"sync/atomic"
 	"time"
+
+	"mytgfs/internal/vfs"
 )
 
 // fileSig 是配置文件的变更指纹：修改时间（纳秒）+ 大小。
@@ -106,4 +108,48 @@ func mergeWindowsBrowserArgs(extra []string) []string {
 		out = append(out, arg)
 	}
 	return out
+}
+
+// idleCachePruner / idleCacheEvictor / cacheClearer 兼容 vfs.FileSystem 的空闲块缓存回收接口。
+type idleCachePruner interface {
+	PruneIdleCache()
+}
+
+type idleCacheEvictor interface {
+	EvictIdle()
+}
+
+type cacheClearer interface {
+	ClearCache()
+}
+
+// pruneFSIdleCache 若卷文件系统实现了空闲块缓存回收方法，则触发一次回收。
+func pruneFSIdleCache(fsys any) bool {
+	if fsys == nil {
+		return false
+	}
+	switch v := fsys.(type) {
+	case idleCachePruner:
+		v.PruneIdleCache()
+		return true
+	case idleCacheEvictor:
+		v.EvictIdle()
+		return true
+	case cacheClearer:
+		v.ClearCache()
+		return true
+	default:
+		return false
+	}
+}
+
+// idleBlockMaxAge 是退后台或窗口隐藏时淘汰 VFS 共享读块缓存的闲置阈值。
+const idleBlockMaxAge = 2 * time.Minute
+
+// evictVFSIdleBlocks 默认指向 vfs.EvictIdleBlocks，便于单测验证调用参数。
+var evictVFSIdleBlocks = vfs.EvictIdleBlocks
+
+// defaultIdlePrune 是空闲/退后台回收钩子的默认实现：淘汰 VFS 共享块缓存中的闲置块。
+func defaultIdlePrune() {
+	evictVFSIdleBlocks(idleBlockMaxAge)
 }

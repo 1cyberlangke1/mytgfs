@@ -17,17 +17,20 @@ import (
 
 // shellOptions 返回桌面与安卓共用的 Wails 选项。
 //
-// 输入：handler 面板路由（热替换包装后的出口）
+// 输入：handler 面板路由（热替换包装后的出口）；extra 需额外挂载的 Wails 服务（如桌面通知服务）
 // 输出：已填好 Assets 与 Services 的 Options
 // 预期：不监听端口；静态资源与安卓桥走同一份 handler；调用方按平台补
 // SingleInstance / Windows 等字段
-func shellOptions(handler http.Handler) application.Options {
+func shellOptions(handler http.Handler, extra ...application.Service) application.Options {
+	services := make([]application.Service, 0, 1+len(extra))
+	services = append(services, application.NewService(web.NewBridge(handler)))
+	services = append(services, extra...)
 	return application.Options{
 		Name:        "mytgfs",
 		Description: "Telegram channel file volumes",
 		Icon:        brand.Large,
 		Assets:      application.AssetOptions{Handler: handler},
-		Services:    []application.Service{application.NewService(web.NewBridge(handler))},
+		Services:    services,
 	}
 }
 

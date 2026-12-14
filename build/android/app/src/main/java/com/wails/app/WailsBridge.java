@@ -5,6 +5,7 @@ import android.app.Activity;
 import android.app.Notification;
 import android.app.NotificationChannel;
 import android.app.NotificationManager;
+import android.app.PendingIntent;
 import android.content.ClipData;
 import android.content.ClipboardManager;
 import android.content.ContentValues;
@@ -79,7 +80,9 @@ import java.util.concurrent.Executor;
 public class WailsBridge {
     private static final String TAG = "WailsBridge";
     private static final boolean DEBUG = BuildConfig.DEBUG;
+    private static final int NOTIFICATION_PERMISSION_REQUEST = 1001;
     private static final int LOCATION_PERMISSION_REQUEST = 1002;
+    private static final int NOTIFICATION_ID_TRANSFER_PROGRESS = 2001;
 
     static {
         // Load the native Go library
@@ -742,33 +745,148 @@ public class WailsBridge {
     }
 
     /**
-     * Post a local notification. json: {"title","body"}. Requests the
-     * POST_NOTIFICATIONS runtime permission on Android 13+.
+     * Request Android 13+ POST_NOTIFICATIONS runtime permission on demand
+     * (called when the user enables a notification switch in settings).
+     */
+    public void requestNotificationPermission() {
+        mainHandler.post(() -> {
+            try {
+                if (Build.VERSION.SDK_INT >= 33 && activity.checkSelfPermission(
+                        "android.permission.POST_NOTIFICATIONS") != PackageManager.PERMISSION_GRANTED) {
+                    activity.requestPermissions(
+                            new String[]{"android.permission.POST_NOTIFICATIONS"},
+                            NOTIFICATION_PERMISSION_REQUEST);
+                }
+            } catch (Exception e) {
+                Log.e(TAG, "requestNotificationPermission failed", e);
+            }
+        });
+    }
+
+    private PendingIntent mainActivityPendingIntent() {
+        Intent intent = new Intent(activity, MainActivity.class);
+        intent.addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP | Intent.FLAG_ACTIVITY_CLEAR_TOP);
+        int flags = PendingIntent.FLAG_UPDATE_CURRENT;
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+            flags |= PendingIntent.FLAG_IMMUTABLE;
+        }
+        return PendingIntent.getActivity(activity, 0, intent, flags);
+    }
+
+    /**
+     * Update the ongoing transfer progress notification on a silent low-importance
+     * channel (mytgfs_transfer_progress) with a fixed notification ID.
+     * json: {"title":"...","body":"...","percent":0..100}
+     */
+    public void updateTransferProgress(final String json) {
+        mainHandler.post(() -> {
+            try {
+                if (Build.VERSION.SDK_INT >= 33 && activity.checkSelfPermission(
+                        "android.permission.POST_NOTIFICATIONS") != PackageManager.PERMISSION_GRANTED) {
+                    return;
+                }
+                JSONObject opts = new JSONObject(json != null ? json : "{}");
+                String title = opts.optString("title", "mytgfs");
+                String body = opts.optString("body", "");
+                int pct = NotificationHelper.clampProgress(opts.optInt("percent", 0));
+                String channelId = NotificationHelper.resolveTransferChannel(true);
+                NotificationManager nm =
+                        (NotificationManager) activity.getSystemService(Context.NOTIFICATION_SERVICE);
+                if (nm == null) {
+                    return;
+                }
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    NotificationChannel ch = new NotificationChannel(
+                            channelId,
+                            NotificationHelper.resolveChannelName(channelId),
+                            NotificationManager.IMPORTANCE_LOW);
+                    ch.setSound(null, null);
+                    ch.enableVibration(false);
+                    nm.createNotificationChannel(ch);
+                }
+                Notification n = new NotificationCompat.Builder(activity, channelId)
+                        .setSmallIcon(android.R.drawable.stat_sys_download)
+                        .setContentTitle(title)
+                        .setContentText(body)
+                        .setOnlyAlertOnce(true)
+                        .setOngoing(true)
+                        .setSilent(true)
+                        .setProgress(100, pct, false)
+                        .setContentIntent(mainActivityPendingIntent())
+                        .build();
+                nm.notify(NOTIFICATION_ID_TRANSFER_PROGRESS, n);
+            } catch (Exception e) {
+                Log.e(TAG, "updateTransferProgress failed", e);
+            }
+        });
+    }
+
+    /**
+     * Cancel the ongoing transfer progress notification.
+     */
+    public void clearTransferProgress() {
+        mainHandler.post(() -> {
+            try {
+                NotificationManager nm =
+                        (NotificationManager) activity.getSystemService(Context.NOTIFICATION_SERVICE);
+                if (nm != null) {
+                    nm.cancel(NOTIFICATION_ID_TRANSFER_PROGRESS);
+                }
+            } catch (Exception e) {
+                Log.e(TAG, "clearTransferProgress failed", e);
+            }
+        });
+    }
+
+    /**
+     * Post a local notification. json: {"title","body","channel"(optional)}.
+     * Also dispatches {"action":"progress"} / {"action":"clear_progress"} to
+     * updateTransferProgress / clearTransferProgress.
      */
     public void postNotification(final String json) {
+        try {
+            JSONObject probe = new JSONObject(json != null ? json : "{}");
+            String action = probe.optString("action", "");
+            if ("progress".equals(action)) {
+                updateTransferProgress(json);
+                return;
+            }
+            if ("clear_progress".equals(action)) {
+                clearTransferProgress();
+                return;
+            }
+        } catch (Exception ignored) {
+        }
         mainHandler.post(() -> {
             try {
                 JSONObject opts = new JSONObject(json);
                 String title = opts.optString("title", "Notification");
                 String body = opts.optString("body", "");
-                String channelId = "wails_default";
+                String channelId = NotificationHelper.resolveChannelId("", opts.optString("channel", ""));
+                String channelName = NotificationHelper.resolveChannelName(channelId);
                 NotificationManager nm =
                         (NotificationManager) activity.getSystemService(Context.NOTIFICATION_SERVICE);
+                if (nm == null) {
+                    return;
+                }
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                     NotificationChannel ch = new NotificationChannel(
-                            channelId, "General", NotificationManager.IMPORTANCE_DEFAULT);
+                            channelId, channelName, NotificationManager.IMPORTANCE_DEFAULT);
                     nm.createNotificationChannel(ch);
                 }
                 if (Build.VERSION.SDK_INT >= 33 && activity.checkSelfPermission(
                         "android.permission.POST_NOTIFICATIONS") != PackageManager.PERMISSION_GRANTED) {
                     activity.requestPermissions(
-                            new String[]{"android.permission.POST_NOTIFICATIONS"}, 1001);
+                            new String[]{"android.permission.POST_NOTIFICATIONS"},
+                            NOTIFICATION_PERMISSION_REQUEST);
+                    return;
                 }
                 Notification n = new NotificationCompat.Builder(activity, channelId)
                         .setSmallIcon(android.R.drawable.ic_dialog_info)
                         .setContentTitle(title)
                         .setContentText(body)
                         .setAutoCancel(true)
+                        .setContentIntent(mainActivityPendingIntent())
                         .build();
                 nm.notify((int) (System.currentTimeMillis() & 0x0fffffff), n);
                 emitEvent("common:notification", "{\"ok\":true}");

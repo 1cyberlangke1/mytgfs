@@ -11,6 +11,7 @@ import (
 
 	"mytgfs/internal/app"
 	"mytgfs/internal/config"
+	"mytgfs/internal/index"
 	"mytgfs/internal/logging"
 	"mytgfs/internal/push"
 	tgsync "mytgfs/internal/sync"
@@ -79,7 +80,7 @@ func (rt *trayRuntime) mountLocal(name string, channelID int64) bool {
 	tv := &trayVolume{
 		vf: vf, name: name, idx: vf.Index, fsys: vf.FS, fmgr: vf.Files,
 		store: vf.Store, proxy: proxy, chatID: channelID,
-		ctx: vctx, cancel: vcancel, done: make(chan struct{}),
+		ctx: vctx, wake: make(chan struct{}, 1), cancel: vcancel, done: make(chan struct{}),
 	}
 
 	rt.reg.Put(name, tv)
@@ -132,6 +133,15 @@ func (rt *trayRuntime) closeSharedPool() {
 	}
 }
 
+// newChannelDiffer 构造频道增量差异拉取器，并注入基于卷索引的 access_hash 本地缓存。
+func newChannelDiffer(api tgsync.ChannelDiffAPI, chatID int64, idx *index.Index) *tgsync.TelegramChannelDiffer {
+	return &tgsync.TelegramChannelDiffer{
+		API:       api,
+		ChannelID: chatID,
+		Cache:     app.NewChannelCache(idx),
+	}
+}
+
 // attach 把已本地挂载的卷接到真实客户端，并起自动同步。
 //
 // 输入：tv 已挂载的卷
@@ -153,7 +163,7 @@ func (rt *trayRuntime) attach(tv *trayVolume) bool {
 	}
 	tv.proxy.Set(api)
 	tv.mu.Lock()
-	tv.differ = &tgsync.TelegramChannelDiffer{API: rt.client.API(), ChannelID: tv.chatID}
+	tv.differ = newChannelDiffer(rt.client.API(), tv.chatID, tv.idx)
 	tv.mu.Unlock()
 
 	// 负数表示默认关闭；协程仍然常驻，托盘菜单打开后下一轮即可同步
@@ -163,12 +173,15 @@ func (rt *trayRuntime) attach(tv *trayVolume) bool {
 		interval = SyncInterval(0)
 	}
 	tv.syncWG.Go(func() {
-		AutoSyncWhile(tv.ctx, StatusNotifier(rt.pushHub), tv.idx, tv.differ, tv.store, interval, &tv.mu, rt.syncOn, func() {
-			// pts 推进＝频道有更新：头像缓存失效重建，事件驱动不轮询
+		AutoSyncWithOptions(tv.ctx, StatusNotifier(rt.pushHub), tv.idx, tv.differ, tv.store, interval, &tv.mu, rt.syncOn, func() {
+			// 频道资料变化或 TooLong：头像缓存失效重建，事件驱动不轮询
 			rt.coverProvider.InvalidateVolume(tv.name)
 		}, func(err error) {
 			// 频道不可用：不能在这里直接卸载（会等自己退出），另起协程收尾
 			rt.wg.Go(func() { rt.dropGoneVolume(tv.name, err) })
+		}, AutoSyncOptions{
+			IsHidden: func() bool { return !rt.winVisible.Load() },
+			Wake:     tv.wake,
 		})
 	})
 	tv.attached.Store(true)

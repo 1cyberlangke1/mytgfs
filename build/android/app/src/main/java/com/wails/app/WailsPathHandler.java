@@ -63,7 +63,7 @@ public class WailsPathHandler implements WebViewAssetLoader.PathHandler {
         InputStream inputStream = new ByteArrayInputStream(data);
         Map<String, String> headers = new HashMap<>();
         headers.put("Access-Control-Allow-Origin", "*");
-        headers.put("Cache-Control", "no-cache");
+        headers.put("Cache-Control", CacheHeaderHelper.cacheControlFor(assetPath, null));
 
         return new WebResourceResponse(
                 mimeType,

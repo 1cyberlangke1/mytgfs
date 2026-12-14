@@ -7,6 +7,7 @@ package trayapp
 
 import (
 	"context"
+	"fmt"
 	"net/http"
 	"os"
 	"runtime"
@@ -26,6 +27,7 @@ import (
 	"mytgfs/internal/i18n"
 	"mytgfs/internal/index"
 	"mytgfs/internal/logging"
+	"mytgfs/internal/notify"
 	"mytgfs/internal/push"
 	"mytgfs/internal/sessionstore"
 	tgsync "mytgfs/internal/sync"
@@ -78,6 +80,7 @@ type trayRuntime struct {
 	authLost atomic.Bool
 
 	pushHub       *push.Hub
+	notifyHub     *notify.Hub
 	appRoot       *app.App
 	coverProvider *app.CoverProvider
 	client        *tgclient.Client
@@ -102,6 +105,13 @@ type trayRuntime struct {
 	usage     []string
 	usageAt   time.Time
 	upSamples map[int64]tipSample
+
+	xferMu        sync.Mutex
+	prevUploads   map[int64]string
+	prevDownloads map[string]string
+
+	// onIdlePrune 是空闲块缓存回收的扩展钩子（窗口隐藏、Android 退后台、空闲态触发）。
+	onIdlePrune func()
 }
 
 // trayVolume 是一个已挂载卷的运行时句柄，供状态展示与手动同步使用。
@@ -122,7 +132,9 @@ type trayVolume struct {
 	syncWG sync.WaitGroup
 	// ctx 是该卷的生命周期上下文，接线时传给同步协程
 	ctx context.Context
-	mu  sync.Mutex // 自动同步与手动同步互斥
+	// wake 用于窗口重新显示或本端写入时立即复位退避并唤醒同步协程
+	wake chan struct{}
+	mu   sync.Mutex // 自动同步与手动同步互斥
 	// cancel 停掉该卷的同步协程；done 在清理协程关完索引与连接池后关闭。
 	// 删卷时先摘列表再 cancel 并等 done，之后才能安全删除索引文件
 	//（Windows 下打开中的 SQLite 文件删除会失败）。
@@ -138,9 +150,12 @@ type trayVolume struct {
 func newTrayRuntime(opts Options, cfg config.Config, cfgPath string, key []byte) *trayRuntime {
 	rt := &trayRuntime{
 		opts: opts, cfg: cfg, cfgPath: cfgPath, apiHash: cfg.APIHash(),
-		cancels:   map[string]context.CancelFunc{},
-		gone:      map[string]bool{},
-		upSamples: map[int64]tipSample{},
+		cancels:       map[string]context.CancelFunc{},
+		gone:          map[string]bool{},
+		upSamples:     map[int64]tipSample{},
+		prevUploads:   map[int64]string{},
+		prevDownloads: map[string]string{},
+		onIdlePrune:   defaultIdlePrune,
 	}
 	rt.rootCtx, rt.rootCancel = context.WithCancel(context.Background())
 
@@ -163,7 +178,12 @@ func newTrayRuntime(opts Options, cfg config.Config, cfgPath string, key []byte)
 			},
 		}
 	}
-	wailsOpts := shellOptions(rt.assetsHandler())
+	notifySender, notifySvc := notify.NewPlatform()
+	var extraServices []application.Service
+	if notifySvc != nil {
+		extraServices = append(extraServices, *notifySvc)
+	}
+	wailsOpts := shellOptions(rt.assetsHandler(), extraServices...)
 	wailsOpts.SingleInstance = single
 	wailsOpts.Windows = application.WindowsOptions{AdditionalBrowserArgs: mergeWindowsBrowserArgs(e2eBrowserArgs())}
 	rt.wailsApp = application.New(wailsOpts)
@@ -174,17 +194,32 @@ func newTrayRuntime(opts Options, cfg config.Config, cfgPath string, key []byte)
 		Height: 760,
 		URL:    "/",
 	})
-	// 关窗只隐藏，托盘与后台同步继续运行；隐藏后推送只记脏标记不再 Emit
+	// 关窗只隐藏，托盘与后台同步继续运行；隐藏后推送只记脏标记不再 Emit，并回收空闲块缓存
 	rt.win.RegisterHook(events.Common.WindowClosing, func(e *application.WindowEvent) {
 		e.Cancel()
 		rt.winVisible.Store(false)
 		rt.win.Hide()
+		rt.pruneIdleCaches()
 	})
 	// WebView 运行时就绪后才可安全 Emit：此前 Hub 发出的 status 事件没有接收者，
 	// 首屏会永久停在挂载前的空状态。就绪时补推一次，让面板重取完整快照。
 	rt.win.OnWindowEvent(events.Common.WindowRuntimeReady, func(*application.WindowEvent) {
 		rt.pushHub.Publish(push.TopicStatus)
 	})
+	// Android 生命周期同步：退后台停每 400ms 跨 JNI 推送并回收缓存，回前台走 gateOnShow 补推一次并唤醒同步
+	rt.wailsApp.Event.OnApplicationEvent(events.Android.ActivityPaused, func(*application.ApplicationEvent) {
+		rt.onEnterBackground()
+	})
+	rt.wailsApp.Event.OnApplicationEvent(events.Android.ActivityStopped, func(*application.ApplicationEvent) {
+		rt.onEnterBackground()
+	})
+	rt.wailsApp.Event.OnApplicationEvent(events.Android.ActivityResumed, func(*application.ApplicationEvent) {
+		rt.onEnterForeground()
+	})
+	rt.wailsApp.Event.OnApplicationEvent(events.Android.ApplicationLowMemory, func(*application.ApplicationEvent) {
+		rt.pruneIdleCaches()
+	})
+
 	// 调试用：设置 MYTGFS_DEBUG_SHOW=1 时启动直接显示主窗口
 	if os.Getenv("MYTGFS_DEBUG_SHOW") != "" {
 		rt.wg.Go(rt.scheduleDebugShow)
@@ -200,8 +235,6 @@ func newTrayRuntime(opts Options, cfg config.Config, cfgPath string, key []byte)
 	}
 
 	rt.reg = app.NewVolumeRegistry[*trayVolume]()
-	// 自动同步开关：每轮读配置，面板改设置后下一轮生效
-	rt.syncOn = SyncEnabled(cfgPath, cfg.Mount.SyncOn())
 	rt.connKey = "tray.state.starting"
 	rt.connText = i18n.T(rt.connKey)
 
@@ -211,7 +244,17 @@ func newTrayRuntime(opts Options, cfg config.Config, cfgPath string, key []byte)
 	// 装配根复用：开卷与写频道头像都走同一套配置/会话
 	rt.appRoot = app.New(cfg, app.Options{Push: rt.pushHub, ConfigPath: cfgPath})
 
-	// 封面服务在装配层创建：挂载循环要在 pts 变化时失效它的缓存
+	// 自动同步开关：优先读内存 appRoot.Config()，避免每 15 秒重复读盘
+	rt.syncOn = SyncEnabledFrom(rt.appRoot.Config)
+
+	// 传输通知调度器：两个开关均默认关闭，关闭状态下严格 0 次底层调用
+	rt.notifyHub = notify.NewHub(notify.Options{
+		Sender:                  notifySender,
+		TransferCompleteEnabled: func() bool { return rt.appRoot.Config().TransferCompleteNotify() },
+		ProgressEnabled:         func() bool { return rt.appRoot.Config().AndroidProgressNotify() },
+	})
+
+	// 封面服务在装配层创建：挂载循环要在频道资料变化时失效它的缓存
 	rt.coverProvider = app.NewCoverProvider(rt.appRoot, func(name string) (*app.VolumeFS, bool) {
 		v, ok := rt.reg.Get(name)
 		if !ok || v.vf == nil {
@@ -248,6 +291,135 @@ func newTrayRuntime(opts Options, cfg config.Config, cfgPath string, key []byte)
 	// 断点断片超过一天就清：Telegram 服务端临时区约一天过期，续不上的断点只会堆积
 	uploadcache.Sweep(datadir.Path("uploads"), 24*time.Hour)
 	return rt
+}
+
+// onEnterBackground 在 Android 退后台时停掉跨 JNI 推送并回收空闲块缓存。
+func (rt *trayRuntime) onEnterBackground() {
+	rt.winVisible.Store(false)
+	rt.pruneIdleCaches()
+}
+
+// onEnterForeground 在 Android 回前台时恢复推送（有积压则补推一次）并唤醒同步循环。
+func (rt *trayRuntime) onEnterForeground() {
+	if gateOnShow(&rt.winVisible, &rt.dirtyHidden) && rt.pushHub != nil {
+		rt.pushHub.Publish(push.TopicStatus)
+	}
+	rt.wakeAllSync()
+}
+
+// pruneIdleCaches 在窗口隐藏、Android 退后台或空闲态触发各卷空闲块缓存回收。
+func (rt *trayRuntime) pruneIdleCaches() {
+	if rt.reg != nil {
+		for _, tv := range rt.reg.Snapshot() {
+			if tv.fsys != nil {
+				pruneFSIdleCache(tv.fsys)
+			}
+		}
+	}
+	if rt.onIdlePrune != nil {
+		rt.onIdlePrune()
+	} else {
+		defaultIdlePrune()
+	}
+}
+
+// wakeAllSync 通知所有已挂载卷的自动同步协程立即复位退避并拉取一次差异。
+func (rt *trayRuntime) wakeAllSync() {
+	if rt.reg == nil {
+		return
+	}
+	for _, tv := range rt.reg.Snapshot() {
+		if tv.wake == nil {
+			continue
+		}
+		select {
+		case tv.wake <- struct{}{}:
+		default:
+		}
+	}
+}
+
+// syncTransferNotifications 对比活跃传输快照并驱动通知调度器（默认关闭时 0 次底层调用）。
+func (rt *trayRuntime) syncTransferNotifications() {
+	if rt.notifyHub == nil || rt.reg == nil {
+		return
+	}
+	curCfg := rt.appRoot.Config()
+	completeOn := curCfg.TransferCompleteNotify()
+	progressOn := curCfg.AndroidProgressNotify()
+	if !completeOn && !progressOn {
+		rt.notifyHub.UpdateProgress(0, "", "", 0)
+		return
+	}
+
+	curUploads := make(map[int64]string)
+	curDownloads := make(map[string]string)
+	var totalDone, totalSize int64
+	activeCount := 0
+
+	for _, tv := range rt.reg.Snapshot() {
+		if tv.fsys == nil {
+			continue
+		}
+		for _, tr := range tv.fsys.Transfers() {
+			if tr.Kind == vfs.TransferStream {
+				continue
+			}
+			key := tv.name + ":" + tr.Path
+			curDownloads[key] = tr.Path
+			activeCount++
+			if tr.Total > 0 {
+				totalDone += tr.Done
+				totalSize += tr.Total
+			}
+		}
+		if q := tv.fsys.Queue(); q != nil {
+			for _, it := range q.ActiveUploads() {
+				curUploads[it.ID] = it.Name
+				activeCount++
+				if it.Size > 0 {
+					totalDone += it.Done
+					totalSize += it.Size
+				}
+			}
+		}
+	}
+
+	var finishedUploads, finishedDownloads []string
+	rt.xferMu.Lock()
+	for id, name := range rt.prevUploads {
+		if _, still := curUploads[id]; !still {
+			finishedUploads = append(finishedUploads, name)
+		}
+	}
+	for key, name := range rt.prevDownloads {
+		if _, still := curDownloads[key]; !still {
+			finishedDownloads = append(finishedDownloads, name)
+		}
+	}
+	rt.prevUploads = curUploads
+	rt.prevDownloads = curDownloads
+	rt.xferMu.Unlock()
+
+	if completeOn {
+		for _, name := range finishedUploads {
+			rt.notifyHub.NotifyUploadComplete(name)
+		}
+		for _, name := range finishedDownloads {
+			rt.notifyHub.NotifyDownloadComplete(name)
+		}
+	}
+
+	if activeCount == 0 {
+		rt.notifyHub.UpdateProgress(0, "", "", 0)
+		return
+	}
+	pct := 0
+	if totalSize > 0 {
+		pct = int((totalDone * 100) / totalSize)
+	}
+	body := fmt.Sprintf("进行中 %d 项 · %d%%", activeCount, pct)
+	rt.notifyHub.UpdateProgress(activeCount, "mytgfs 传输中", body, pct)
 }
 
 // assetsHandler 返回面板路由的唯一出口。
@@ -302,7 +474,7 @@ func (rt *trayRuntime) uiUpdate(fn func()) {
 	application.InvokeSync(fn)
 }
 
-// showWindow 显示主窗口并在隐藏期有积压时补推状态。
+// showWindow 显示主窗口并在隐藏期有积压时补推状态，同时复位同步退避。
 //
 // 输入：无
 // 输出：无
@@ -313,6 +485,7 @@ func (rt *trayRuntime) showWindow() {
 	if gateOnShow(&rt.winVisible, &rt.dirtyHidden) {
 		rt.pushHub.Publish(push.TopicStatus)
 	}
+	rt.wakeAllSync()
 }
 
 // rt.connKey 是状态对应的语言包键，state_code 由它映射；rt.connText 只用于展示
@@ -368,6 +541,7 @@ func (rt *trayRuntime) unmountAll() {
 // 输出：Wails 主循环错误；正常退出返回 nil
 // 预期：退出时先停卷协程再等在跑协程收尾，5 秒未收尾直接返回
 func (rt *trayRuntime) run() error {
+	defer rt.notifyHub.Close()
 	defer rt.pushHub.Close()
 	defer rt.closeSharedPool()
 
@@ -404,10 +578,14 @@ func (rt *trayRuntime) run() error {
 	// 面板路由直接挂到 webview：不监听端口、不开浏览器
 	rt.setHandler(rt.buildPanel())
 
-	// 桌面传输通道：Hub 统一扇出，这里只把主题翻成 Wails 原生事件名
+	// 桌面传输通道：Hub 统一扇出，这里把主题翻成 Wails 原生事件名并同步通知状态
 	unsubscribe := rt.pushHub.Subscribe(func(topic string) {
-		// 窗口隐藏时不 Emit（只记脏标记），避免不断 eval 唤醒 WebView2；
-		// 重新显示时 showWindow 补推一次状态即可对齐
+		rt.syncTransferNotifications()
+		if topic == push.TopicProgress || topic == push.TopicConfig {
+			rt.wakeAllSync()
+		}
+		// 窗口隐藏或 Android 退后台时不 Emit（只记脏标记），避免不断 eval / 跨 JNI 推送；
+		// 重新显示或回前台时由 gateOnShow 补推一次状态即可对齐
 		if gateEmit(&rt.winVisible, &rt.dirtyHidden) {
 			rt.wailsApp.Event.Emit(push.DesktopEvent(topic))
 		}

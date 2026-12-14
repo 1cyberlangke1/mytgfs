@@ -176,6 +176,15 @@ public class WailsJSBridge {
     }
 
     /**
+     * Request Android 13+ notification permission on demand when the user
+     * enables a notification setting in the UI.
+     */
+    @JavascriptInterface
+    public void requestNotificationPermission() {
+        bridge.requestNotificationPermission();
+    }
+
+    /**
      * Send a callback response to JavaScript
      */
     private void sendCallback(String callbackId, String result, String error) {

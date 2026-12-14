@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"mytgfs/internal/config"
 	"mytgfs/internal/index"
 	tgsync "mytgfs/internal/sync"
 	"mytgfs/internal/telegramstore"
@@ -238,5 +239,165 @@ func TestAutoSyncWhileHonorsSwitch(t *testing.T) {
 	case <-called:
 	case <-time.After(3 * time.Second):
 		t.Fatal("打开后没有同步")
+	}
+}
+
+// TestNextSyncIntervalBackoffAndHidden 验证空差量指数退避、隐藏窗口长间隔与服务端 Timeout 下限。
+func TestNextSyncIntervalBackoffAndHidden(t *testing.T) {
+	base := 15 * time.Second
+	maxWait := 180 * time.Second
+
+	cases := []struct {
+		name          string
+		emptyStreak   int
+		hidden        bool
+		serverTimeout time.Duration
+		want          time.Duration
+	}{
+		{"有变更保持基础间隔", 0, false, 0, 15 * time.Second},
+		{"第1次空差量翻倍", 1, false, 0, 30 * time.Second},
+		{"第2次空差量", 2, false, 0, 60 * time.Second},
+		{"第3次空差量", 3, false, 0, 120 * time.Second},
+		{"第4次封顶180s", 4, false, 0, 180 * time.Second},
+		{"窗口隐藏直接长间隔", 0, true, 0, 180 * time.Second},
+		{"不低于服务端Timeout", 1, false, 45 * time.Second, 45 * time.Second},
+	}
+	for _, c := range cases {
+		if got := nextSyncInterval(base, maxWait, c.emptyStreak, c.hidden, c.serverTimeout); got != c.want {
+			t.Errorf("%s: got %v, want %v", c.name, got, c.want)
+		}
+	}
+}
+
+// emptyDiffer 始终返回空差量并记录每次调用时间戳。
+type emptyDiffer struct {
+	mu    sync.Mutex
+	times []time.Time
+	ch    chan struct{}
+}
+
+func (e *emptyDiffer) ChannelDifference(_ context.Context, pts, _ int) (tgsync.Difference, error) {
+	e.mu.Lock()
+	e.times = append(e.times, time.Now())
+	e.mu.Unlock()
+	select {
+	case e.ch <- struct{}{}:
+	default:
+	}
+	return tgsync.Difference{Pts: pts, Final: true}, nil
+}
+
+// TestAutoSyncEmptyBackoffHiddenAndWake 验证空差量退避、隐藏窗口降频与外部唤醒立即复位。
+func TestAutoSyncEmptyBackoffHiddenAndWake(t *testing.T) {
+	idx := newTestIndex(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	var hidden atomic.Bool
+	hidden.Store(true)
+	wake := make(chan struct{}, 1)
+	d := &emptyDiffer{ch: make(chan struct{}, 16)}
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		AutoSyncWithOptions(ctx, nil, idx, d, fakeNodes{}, 15*time.Millisecond, nil, nil, nil, nil, AutoSyncOptions{
+			MaxInterval: 500 * time.Millisecond,
+			IsHidden:    hidden.Load,
+			Wake:        wake,
+		})
+	}()
+
+	// 首轮立即执行
+	select {
+	case <-d.ch:
+	case <-time.After(2 * time.Second):
+		t.Fatal("未执行首轮同步")
+	}
+
+	// 窗口隐藏时使用 500ms 长间隔：120ms 内不应再触发第 2 轮
+	select {
+	case <-d.ch:
+		t.Fatal("隐藏窗口期应降频，不应在 120ms 内重复同步")
+	case <-time.After(120 * time.Millisecond):
+	}
+
+	// 窗口恢复可见并发送外部唤醒：应立即复位并触发下一轮同步
+	hidden.Store(false)
+	wakeAt := time.Now()
+	wake <- struct{}{}
+
+	select {
+	case <-d.ch:
+	case <-time.After(200 * time.Millisecond):
+		t.Fatal("外部唤醒后未立即触发同步")
+	}
+	if elapsed := time.Since(wakeAt); elapsed > 150*time.Millisecond {
+		t.Fatalf("唤醒响应过慢: %v", elapsed)
+	}
+
+	// 连续空差量指数退避：第 2 次(wake 后)到第 3 次约 30ms，第 3 到第 4 次约 60ms
+	for i := 0; i < 2; i++ {
+		select {
+		case <-d.ch:
+		case <-time.After(2 * time.Second):
+			t.Fatalf("等待第 %d 次退避同步超时", i+3)
+		}
+	}
+	cancel()
+	<-done
+
+	d.mu.Lock()
+	ts := append([]time.Time(nil), d.times...)
+	d.mu.Unlock()
+	if len(ts) < 4 {
+		t.Fatalf("同步次数不足: %d", len(ts))
+	}
+	gap1 := ts[2].Sub(ts[1])
+	gap2 := ts[3].Sub(ts[2])
+	if gap2 <= gap1 {
+		t.Fatalf("空差量退避未增长: gap1=%v gap2=%v", gap1, gap2)
+	}
+}
+
+// TestAutoSyncFileWriteDoesNotInvalidateCover 普通文件写入不应触发封面缓存失效，TooLong 才失效。
+func TestAutoSyncFileWriteDoesNotInvalidateCover(t *testing.T) {
+	if shouldInvalidateCover(tgsync.ChannelSyncResult{Pulled: 1, PtsMoved: true}) {
+		t.Fatal("普通文件写入不应触发 InvalidateCover")
+	}
+	if !shouldInvalidateCover(tgsync.ChannelSyncResult{Truncated: true}) {
+		t.Fatal("TooLong(Truncated) 应触发 InvalidateCover")
+	}
+	if !shouldInvalidateCover(tgsync.ChannelSyncResult{PtsMoved: true}) {
+		t.Fatal("纯非文件 pts 推进应触发 InvalidateCover")
+	}
+}
+
+// TestSyncEnabledFromMemory 验证 SyncEnabledFrom 直接读取内存配置而非读盘。
+func TestSyncEnabledFromMemory(t *testing.T) {
+	yes, no := true, false
+	cur := config.Config{Mount: config.Mount{AutoSync: &yes}}
+	check := SyncEnabledFrom(func() config.Config { return cur })
+	if !check() {
+		t.Fatal("内存配置开启时应返回 true")
+	}
+	cur.Mount.AutoSync = &no
+	if check() {
+		t.Fatal("内存配置关闭后应立即返回 false")
+	}
+}
+
+type fakeIdlePruner struct{ calls int }
+
+func (f *fakeIdlePruner) PruneIdleCache() { f.calls++ }
+
+// TestPruneFSIdleCacheHook 验证空闲块缓存回收钩子。
+func TestPruneFSIdleCacheHook(t *testing.T) {
+	p := &fakeIdlePruner{}
+	if !pruneFSIdleCache(p) || p.calls != 1 {
+		t.Fatalf("PruneIdleCache 未被触发: calls=%d", p.calls)
+	}
+	if pruneFSIdleCache(struct{}{}) {
+		t.Fatal("未实现回收接口的对象应返回 false")
 	}
 }
