@@ -13,7 +13,7 @@ import (
 	"fmt"
 	"io/fs"
 	"os"
-	"sort"
+	"slices"
 	"strings"
 	"sync"
 )
@@ -98,7 +98,7 @@ func listLocales(fsys fs.FS) []string {
 		}
 		out = append(out, strings.TrimSuffix(e.Name(), ".json"))
 	}
-	sort.Strings(out)
+	slices.Sort(out)
 	return out
 }
 

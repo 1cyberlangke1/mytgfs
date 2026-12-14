@@ -292,8 +292,8 @@ func (q *Queue) Start(ctx context.Context) {
 	q.mu.Unlock()
 
 	for i := range q.wakes {
-		q.wg.Add(1)
-		go q.loop(runCtx, q.wakes[i])
+		wake := q.wakes[i]
+		q.wg.Go(func() { q.loop(runCtx, wake) })
 	}
 	q.signal()
 }
@@ -769,7 +769,6 @@ func (q *Queue) signal() {
 //
 // 预期：wake 通道来自 Open 时固定创建的 q.wakes，本协程退出即不再接收唤醒
 func (q *Queue) loop(ctx context.Context, wake chan struct{}) {
-	defer q.wg.Done()
 	for {
 		if ctx.Err() != nil {
 			return
