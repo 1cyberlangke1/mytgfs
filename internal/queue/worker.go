@@ -68,6 +68,10 @@ func (q *Queue) claim(ctx context.Context) (Job, bool, error) {
 			uploading[vol] = n
 		}
 	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return Job{}, false, err
+	}
 	rows.Close()
 
 	cands, err := q.db.QueryContext(ctx,
@@ -95,6 +99,10 @@ func (q *Queue) claim(ctx context.Context) (Job, bool, error) {
 		}
 		job, found = c, true
 		break
+	}
+	if err := cands.Err(); err != nil {
+		cands.Close()
+		return Job{}, false, err
 	}
 	cands.Close()
 	if !found {

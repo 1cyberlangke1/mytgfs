@@ -72,7 +72,11 @@ func SquareJPEG(raw []byte) ([]byte, error) {
 	sx := b.Min.X + (w-side)/2
 	sy := b.Min.Y + (h-side)/2
 	crop := image.Rect(sx, sy, sx+side, sy+side)
-	xdraw.CatmullRom.Scale(dst, dst.Bounds(), src, crop, xdraw.Src, nil)
+	if side == Side {
+		xdraw.Copy(dst, image.Point{}, src, crop, xdraw.Src, nil)
+	} else {
+		xdraw.CatmullRom.Scale(dst, dst.Bounds(), src, crop, xdraw.Src, nil)
+	}
 
 	var buf bytes.Buffer
 	if err := jpeg.Encode(&buf, dst, &jpeg.Options{Quality: 90}); err != nil {

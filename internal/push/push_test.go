@@ -92,10 +92,15 @@ func TestHubUnsubscribe(t *testing.T) {
 	sink := &sinkRecorder{}
 	cancel := hub.Subscribe(sink.collect)
 	cancel()
+	probe := &sinkRecorder{}
+	hub.Subscribe(probe.collect)
 	hub.Publish(TopicStatus)
 
-	time.Sleep(100 * time.Millisecond)
-	if len(sink.topics) != 0 {
+	waitUntil(t, func() bool { return probe.contains(TopicStatus) })
+	sink.mu.Lock()
+	got := len(sink.topics)
+	sink.mu.Unlock()
+	if got != 0 {
 		t.Fatalf("退订后仍收到 %v", sink.topics)
 	}
 }
@@ -149,7 +154,7 @@ func waitUntil(t *testing.T, cond func() bool) {
 		if cond() {
 			return
 		}
-		time.Sleep(10 * time.Millisecond)
+		time.Sleep(5 * time.Millisecond)
 	}
 	t.Fatal("等待事件超时")
 }

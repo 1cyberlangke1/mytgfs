@@ -50,16 +50,23 @@ func mustOpen(root, p string) *os.File {
 // ctxFile 让 Read 响应取消，模拟真实网络读被暂停打断。
 type ctxFile struct {
 	*os.File
-	ctx  context.Context
-	slow bool
+	ctx       context.Context
+	blockAt   int // 第 blockAt 次 Read 阻塞直到 ctx 取消或 gate 关闭（0 表示不阻塞）
+	reads     int
+	onBlocked func()
+	gate      chan struct{}
 }
 
 func (f *ctxFile) Read(p []byte) (int, error) {
-	if f.slow {
+	f.reads++
+	if f.blockAt > 0 && f.reads == f.blockAt {
+		if f.onBlocked != nil {
+			f.onBlocked()
+		}
 		select {
 		case <-f.ctx.Done():
 			return 0, f.ctx.Err()
-		case <-time.After(time.Millisecond):
+		case <-f.gate:
 		}
 	}
 	return f.File.Read(p)
@@ -96,7 +103,7 @@ func waitDownloaded(t *testing.T, dl *downloadStore, name string) {
 				return
 			}
 		}
-		time.Sleep(10 * time.Millisecond)
+		time.Sleep(5 * time.Millisecond)
 	}
 	t.Fatalf("下载未完成: tasks=%+v", dl.Tasks())
 }
@@ -210,10 +217,24 @@ func TestDownloadPauseResume(t *testing.T) {
 	dl := newDownloadStore(func() string { return dir }, func(string) (fm.Files, bool) {
 		return openFiles{&fakeFiles{}, src}, true
 	}, nil)
-	// slow 模式由 ctxFile 决定；这里换一个会注入 slow 的 opener
+	// 暂停前在第 2 个分片读时阻塞，保证已落盘首片且绝不会在 Pause 前跑完；
+	// Resume 前关闭 gate，续传直接写完剩余内容。
+	blocked := make(chan struct{}, 1)
+	gate := make(chan struct{})
 	dl.open = func(string) (fm.Files, bool) {
 		return fmFunc(func(ctx context.Context, p string) (vfs.File, error) {
-			return &ctxFile{File: mustOpen(src, p), ctx: ctx, slow: true}, nil
+			return &ctxFile{
+				File:    mustOpen(src, p),
+				ctx:     ctx,
+				blockAt: 2,
+				gate:    gate,
+				onBlocked: func() {
+					select {
+					case blocked <- struct{}{}:
+					default:
+					}
+				},
+			}, nil
 		}), true
 	}
 
@@ -221,21 +242,27 @@ func TestDownloadPauseResume(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Start: %v", err)
 	}
-	deadline := time.Now().Add(3 * time.Second)
-	for time.Now().Before(deadline) {
-		if tasks := dl.Tasks(); len(tasks) == 1 && tasks[0].Done > 0 {
-			break
-		}
-		time.Sleep(5 * time.Millisecond)
+	select {
+	case <-blocked:
+	case <-time.After(3 * time.Second):
+		t.Fatal("未进入第 2 分片阻塞点")
 	}
 	if err := dl.Pause(task.ID); err != nil {
 		t.Fatalf("Pause: %v", err)
 	}
-	time.Sleep(20 * time.Millisecond)
-	tasks := dl.Tasks()
+	pauseDeadline := time.Now().Add(3 * time.Second)
+	var tasks []downloadTask
+	for time.Now().Before(pauseDeadline) {
+		tasks = dl.Tasks()
+		if len(tasks) == 1 && tasks[0].State == downloadPaused {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
 	if len(tasks) != 1 || tasks[0].State != downloadPaused {
 		t.Fatalf("暂停后 tasks = %+v", tasks)
 	}
+	close(gate)
 	if err := dl.Resume(task.ID); err != nil {
 		t.Fatalf("Resume: %v", err)
 	}

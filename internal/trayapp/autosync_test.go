@@ -16,15 +16,21 @@ import (
 
 // fakeDiffer 首轮返回一条节点变更事件，之后返回空差异。
 type fakeDiffer struct {
-	mu    sync.Mutex
-	calls int
+	mu     sync.Mutex
+	calls  int
+	onCall func()
 }
 
 func (f *fakeDiffer) ChannelDifference(_ context.Context, _, _ int) (tgsync.Difference, error) {
 	f.mu.Lock()
-	defer f.mu.Unlock()
 	f.calls++
-	if f.calls == 1 {
+	c := f.calls
+	cb := f.onCall
+	f.mu.Unlock()
+	if cb != nil {
+		cb()
+	}
+	if c == 1 {
 		return tgsync.Difference{Pts: 10, Final: true, Changed: []int{2}}, nil
 	}
 	return tgsync.Difference{Pts: 10, Final: true}, nil
@@ -167,12 +173,23 @@ func TestAutoSyncInvalidatesCoverOnPtsMove(t *testing.T) {
 func TestAutoSyncNilNotify(t *testing.T) {
 	idx := newTestIndex(t)
 	ctx, cancel := context.WithCancel(context.Background())
+	called := make(chan struct{}, 1)
+	d := &fakeDiffer{onCall: func() {
+		select {
+		case called <- struct{}{}:
+		default:
+		}
+	}}
 	finished := make(chan struct{})
 	go func() {
 		defer close(finished)
-		AutoSyncWhile(ctx, nil, idx, &fakeDiffer{}, fakeNodes{}, 20*time.Millisecond, nil, nil, nil, nil)
+		AutoSyncWhile(ctx, nil, idx, d, fakeNodes{}, 5*time.Millisecond, nil, nil, nil, nil)
 	}()
-	time.Sleep(60 * time.Millisecond)
+	select {
+	case <-called:
+	case <-time.After(3 * time.Second):
+		t.Fatal("AutoSyncWhile 未触发首次同步")
+	}
 	cancel()
 	select {
 	case <-finished:
@@ -186,10 +203,30 @@ func TestAutoSyncWhileHonorsSwitch(t *testing.T) {
 	idx := newTestIndex(t)
 	ctx := t.Context()
 	var on atomic.Bool
-	d := &fakeDiffer{}
-	go AutoSyncWhile(ctx, nil, idx, d, fakeNodes{}, 20*time.Millisecond, nil, on.Load, nil, nil)
+	var checks atomic.Int32
+	checked := make(chan struct{}, 1)
+	called := make(chan struct{}, 1)
+	d := &fakeDiffer{onCall: func() {
+		select {
+		case called <- struct{}{}:
+		default:
+		}
+	}}
+	go AutoSyncWhile(ctx, nil, idx, d, fakeNodes{}, 5*time.Millisecond, nil, func() bool {
+		if checks.Add(1) >= 3 {
+			select {
+			case checked <- struct{}{}:
+			default:
+			}
+		}
+		return on.Load()
+	}, nil, nil)
 
-	time.Sleep(60 * time.Millisecond)
+	select {
+	case <-checked:
+	case <-time.After(3 * time.Second):
+		t.Fatal("未轮询开关状态")
+	}
 	d.mu.Lock()
 	closed := d.calls
 	d.mu.Unlock()
@@ -197,15 +234,9 @@ func TestAutoSyncWhileHonorsSwitch(t *testing.T) {
 		t.Fatalf("关闭时不该同步，实际 %d 轮", closed)
 	}
 	on.Store(true)
-	deadline := time.Now().Add(3 * time.Second)
-	for time.Now().Before(deadline) {
-		d.mu.Lock()
-		opened := d.calls
-		d.mu.Unlock()
-		if opened > 0 {
-			return
-		}
-		time.Sleep(10 * time.Millisecond)
+	select {
+	case <-called:
+	case <-time.After(3 * time.Second):
+		t.Fatal("打开后没有同步")
 	}
-	t.Fatal("打开后没有同步")
 }

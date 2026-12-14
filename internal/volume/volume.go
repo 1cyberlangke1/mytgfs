@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync"
 	"time"
 
 	"mytgfs/internal/brand"
@@ -82,7 +83,7 @@ func Create(ctx context.Context, api channel.API, req Request) (Result, error) {
 	partial.BotID = botID
 
 	// 默认头像用项目图标：新卷在 Telegram 里一眼能认出是 mytgfs
-	if avatar, aerr := cover.SquareJPEG(brand.Large); aerr != nil {
+	if avatar, aerr := defaultAvatarJPEG(); aerr != nil {
 		partial.AvatarErr = aerr
 	} else if aerr := channel.SetPhoto(ctx, api, ch.ChannelID, ch.AccessHash, avatar); aerr != nil {
 		partial.AvatarErr = aerr
@@ -134,3 +135,9 @@ func CleanupCancelled(ctx context.Context, api channel.DeleteAPI, res Result) er
 func ChatID(channelID int64) int64 {
 	return -1000000000000 - channelID
 }
+
+// defaultAvatarJPEG 懒加载并缓存默认卷头像的 JPEG 字节。
+// brand.Large 是编译期嵌入的静态 PNG，首次编码后复用避免重复重采样。
+var defaultAvatarJPEG = sync.OnceValues(func() ([]byte, error) {
+	return cover.SquareJPEG(brand.Large)
+})

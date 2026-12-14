@@ -57,7 +57,6 @@ const (
 	// maxPending 是排队中 + 执行中的任务上限：防止一次批量操作把表撑爆。
 	maxPending     = 2000
 	defaultWorkers = 4
-	minBackoff     = time.Second
 	maxBackoff     = time.Minute
 	// progressGap 是执行中进度推送的最小间隔。
 	progressGap  = 200 * time.Millisecond
@@ -69,6 +68,9 @@ const (
 	// 1 msg/s 限流兜住，不随这里放大。
 	uploadLane = 3
 )
+
+// minBackoff 是重试退避的起始间隔；测试可临时调小以加速。
+var minBackoff = time.Second
 
 // Job 是一条待执行任务。
 type Job struct {

@@ -19,6 +19,14 @@ import (
 	"mytgfs/internal/telegramstore"
 )
 
+// fastBackoff 临时缩短重试退避起始间隔，测试结束自动恢复。
+func fastBackoff(t *testing.T) {
+	t.Helper()
+	old := minBackoff
+	minBackoff = 5 * time.Millisecond
+	t.Cleanup(func() { minBackoff = old })
+}
+
 // newTestQueue 打开一个独立库并启动队列，测试结束自动关闭。
 //
 // 输入：t 测试；workers 并发槽数
@@ -105,6 +113,9 @@ func TestSameVolumeSerial(t *testing.T) {
 	running := map[string]int{}
 	maxDemo := 0
 	maxTotal := 0
+	demoStarted := make(chan string, 2)
+	demo2Started := make(chan struct{}, 1)
+	release := make(chan struct{})
 	q.SetHandler(func(_ context.Context, j Job) error {
 		mu.Lock()
 		running[j.Volume]++
@@ -119,7 +130,12 @@ func TestSameVolumeSerial(t *testing.T) {
 			maxTotal = total
 		}
 		mu.Unlock()
-		time.Sleep(200 * time.Millisecond)
+		if j.Volume == "demo" {
+			demoStarted <- j.Name
+		} else {
+			demo2Started <- struct{}{}
+		}
+		<-release
 		mu.Lock()
 		running[j.Volume]--
 		mu.Unlock()
@@ -138,6 +154,24 @@ func TestSameVolumeSerial(t *testing.T) {
 		}
 		ids = append(ids, id)
 	}
+	// 等 demo 的第一条与 demo2 同时进入执行，确定性证明跨卷并行
+	select {
+	case <-demoStarted:
+	case <-time.After(3 * time.Second):
+		t.Fatal("demo job did not start")
+	}
+	select {
+	case <-demo2Started:
+	case <-time.After(3 * time.Second):
+		t.Fatal("demo2 job did not start concurrently with demo")
+	}
+	// 此时 demo 的第二条绝不可被领走
+	if _, ok, err := q.claim(t.Context()); err != nil {
+		t.Fatalf("claim: %v", err)
+	} else if ok {
+		t.Fatal("demo second job was claimed while first is still running")
+	}
+	close(release)
 	for _, id := range ids {
 		if err := q.Wait(t.Context(), id); err != nil {
 			t.Fatalf("wait: %v", err)
@@ -248,6 +282,7 @@ func TestRestartRequeuesRunning(t *testing.T) {
 // 输出：最终 done，Attempt >= 3
 // 预期：断网/429 这类错误不会被判死
 func TestTransientErrorRetries(t *testing.T) {
+	fastBackoff(t)
 	q := newTestQueue(t, 1)
 	var mu sync.Mutex
 	attempts := 0

@@ -17,8 +17,13 @@ func makePNG(t *testing.T, w, h int) []byte {
 	t.Helper()
 	img := image.NewRGBA(image.Rect(0, 0, w, h))
 	for y := range h {
+		row := img.Pix[y*img.Stride:]
 		for x := range w {
-			img.Set(x, y, color.RGBA{R: uint8(x % 256), G: uint8(y % 256), B: 128, A: 255})
+			off := x * 4
+			row[off] = uint8(x)
+			row[off+1] = uint8(y)
+			row[off+2] = 128
+			row[off+3] = 255
 		}
 	}
 	var buf bytes.Buffer
@@ -39,7 +44,8 @@ func TestSquareJPEGCropsToSquare(t *testing.T) {
 		{400, 200},
 		{200, 400},
 		{16, 16},
-		{1024, 1024},
+		{512, 512},
+		{600, 600},
 	}
 	for _, c := range cases {
 		out, err := SquareJPEG(makePNG(t, c.w, c.h))

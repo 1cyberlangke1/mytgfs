@@ -107,13 +107,18 @@ func TestUploadNowShutdownPreservesTempThumbAndPending(t *testing.T) {
 
 type sfStore struct {
 	*fakeStore
-	calls atomic.Int32
-	gate  chan struct{}
-	block []byte
+	calls   atomic.Int32
+	entered chan struct{}
+	gate    chan struct{}
+	block   []byte
 }
 
 func (s *sfStore) ReadRange(ctx context.Context, p *telegramstore.Part, offset int64, length int, progress func(done int64)) ([]byte, error) {
 	s.calls.Add(1)
+	select {
+	case s.entered <- struct{}{}:
+	default:
+	}
 	<-s.gate
 	if progress != nil {
 		progress(offset + int64(length))
@@ -134,6 +139,7 @@ func TestBlockAtSingleflightDedup(t *testing.T) {
 	payload := bytes.Repeat([]byte("A"), 64<<10)
 	st := &sfStore{
 		fakeStore: newFakeStore(),
+		entered:   make(chan struct{}, 1),
 		gate:      make(chan struct{}),
 		block:     payload,
 	}
@@ -165,8 +171,9 @@ func TestBlockAtSingleflightDedup(t *testing.T) {
 			}
 		})
 	}
-	// 等并发请求都进入 singleflight 后再放行
-	time.Sleep(30 * time.Millisecond)
+	// 等首个请求进入 ReadRange 且其余并发读汇入 singleflight 后再放行
+	<-st.entered
+	time.Sleep(10 * time.Millisecond)
 	close(st.gate)
 	wg.Wait()
 	close(errs)

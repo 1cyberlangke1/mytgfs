@@ -16,6 +16,7 @@ import (
 
 // TestConnInterruptedRetriesThenSucceeds 引擎掐断连接后自动重试，第二次成功。
 func TestConnInterruptedRetriesThenSucceeds(t *testing.T) {
+	fastBackoff(t)
 	q := newTestQueue(t, 1)
 	var calls atomic.Int32
 	q.SetHandler(func(context.Context, Job) error {

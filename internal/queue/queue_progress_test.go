@@ -128,11 +128,15 @@ func TestMetadataJobWaitsForUploads(t *testing.T) {
 	if err != nil {
 		t.Fatalf("enqueue mkdir: %v", err)
 	}
+	if _, ok, err := q.claim(ctx); err != nil {
+		t.Fatalf("claim: %v", err)
+	} else if ok {
+		t.Fatal("上传未结束时 mkdir 不应被领走")
+	}
 	select {
 	case kind := <-started:
 		t.Fatalf("%s 在上传未结束时启动", kind)
-	case <-time.After(300 * time.Millisecond):
-		// 期望：没有第二个任务启动
+	default:
 	}
 	close(releaseUpload)
 	if kind := <-started; kind != KindMkdir {

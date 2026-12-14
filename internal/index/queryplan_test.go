@@ -9,6 +9,7 @@ package index
 
 import (
 	"context"
+	"database/sql"
 	"fmt"
 	"strings"
 	"testing"
@@ -29,20 +30,27 @@ func seedBigTree(t testing.TB, idx *Index, files int) int {
 	if err := idx.PutNode(ctx, Node{ID: 1, Name: "big", IsDir: true}); err != nil {
 		t.Fatalf("seed dir: %v", err)
 	}
-	for i := range files {
-		n := Node{
-			ID:       1000 + i,
-			ParentID: 1,
-			Name:     fmt.Sprintf("f%05d.txt", i),
-			Size:     int64(100 + i),
-			Sha256:   fmt.Sprintf("sha-%03d", i%100),
+	if err := idx.tx(ctx, func(tx *sql.Tx) error {
+		stmt, err := tx.PrepareContext(ctx, `
+INSERT OR REPLACE INTO nodes(id, parent_id, name, is_dir, path, document_id, access_hash, file_reference, size, mtime, sha256, thumb)
+VALUES(?, 1, ?, 0, ?, ?, 0, NULL, ?, 0, ?, NULL)`)
+		if err != nil {
+			return err
 		}
-		if i < 10 {
-			n.DocumentID = 77
+		defer stmt.Close()
+		for i := range files {
+			name := fmt.Sprintf("f%05d.txt", i)
+			var docID int64
+			if i < 10 {
+				docID = 77
+			}
+			if _, err := stmt.ExecContext(ctx, 1000+i, name, "/big/"+name, docID, int64(100+i), fmt.Sprintf("sha-%03d", i%100)); err != nil {
+				return err
+			}
 		}
-		if err := idx.PutNode(ctx, n); err != nil {
-			t.Fatalf("seed file %d: %v", i, err)
-		}
+		return nil
+	}); err != nil {
+		t.Fatalf("seed files: %v", err)
 	}
 	return 1
 }
@@ -175,17 +183,23 @@ ORDER BY CASE WHEN path = ? OR (path >= ? AND path < ?) THEN 0 ELSE 1 END, id DE
 	// 同 size 的文件造多行：单独看 size 不选择、(size, sha256) 才稀有，
 	// ANALYZE 后规划器才会为 FindContent 选 idx_nodes_content 而非 idx_nodes_stats
 	ctx := context.Background()
-	for i := range 800 {
-		n := Node{
-			ID:       9000 + i,
-			ParentID: dirID,
-			Name:     fmt.Sprintf("dup%04d.bin", i),
-			Size:     150,
-			Sha256:   fmt.Sprintf("dup-%04d", i),
+	if err := idx.tx(ctx, func(tx *sql.Tx) error {
+		stmt, err := tx.PrepareContext(ctx, `
+INSERT OR REPLACE INTO nodes(id, parent_id, name, is_dir, path, document_id, access_hash, file_reference, size, mtime, sha256, thumb)
+VALUES(?, ?, ?, 0, ?, 0, 0, NULL, 150, 0, ?, NULL)`)
+		if err != nil {
+			return err
 		}
-		if err := idx.PutNode(ctx, n); err != nil {
-			t.Fatalf("seed dup %d: %v", i, err)
+		defer stmt.Close()
+		for i := range 800 {
+			name := fmt.Sprintf("dup%04d.bin", i)
+			if _, err := stmt.ExecContext(ctx, 9000+i, dirID, name, "/big/"+name, fmt.Sprintf("dup-%04d", i)); err != nil {
+				return err
+			}
 		}
+		return nil
+	}); err != nil {
+		t.Fatalf("seed dups: %v", err)
 	}
 	if _, err := idx.db.ExecContext(ctx, `ANALYZE nodes`); err != nil {
 		t.Fatalf("ANALYZE: %v", err)

@@ -60,10 +60,12 @@ func retryTransient(ctx context.Context, fn func() error) error {
 		if !isTransientRPC(err) || attempt == loginRetries {
 			return err
 		}
+		timer := time.NewTimer(time.Duration(attempt+1) * time.Second)
 		select {
 		case <-ctx.Done():
+			timer.Stop()
 			return ctx.Err()
-		case <-time.After(time.Duration(attempt+1) * time.Second):
+		case <-timer.C:
 		}
 	}
 	return err

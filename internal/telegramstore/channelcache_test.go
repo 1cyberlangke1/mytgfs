@@ -114,6 +114,7 @@ func TestUploadRetriesAfterChannelInvalid(t *testing.T) {
 		sendErrs:     []error{tgerr.New(400, "CHANNEL_INVALID")},
 	}
 	st := New(api, 42)
+	st.SetInterval(0)
 	data := []byte("abcd")
 	part, err := st.UploadResumable(t.Context(), bytes.NewReader(data), int64(len(data)),
 		"k", "a.bin", "application/octet-stream", "")
