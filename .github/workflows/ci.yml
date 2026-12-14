@@ -362,14 +362,16 @@ jobs:
           adb_bin="$ANDROID_HOME/platform-tools/adb"
           sysimg_dir="$ANDROID_HOME/system-images/android-35/google_apis/x86_64"
           if [ ! -d "$sysimg_dir" ] || [ ! -x "$emulator_bin" ]; then
-            yes | "$sdkmanager" --licenses > /dev/null
+            (set +o pipefail; yes | "$sdkmanager" --licenses > /dev/null)
             [ -x "$emulator_bin" ] || "$sdkmanager" "emulator"
             [ -d "$sysimg_dir" ] || "$sdkmanager" "system-images;android-35;google_apis;x86_64"
           fi
           "$adb_bin" start-server
-          echo "no" | "$avdmanager" create avd --force -n test_avd \
+          dev_profile="pixel_6"
+          "$avdmanager" list device -c 2>/dev/null | grep -qx "$dev_profile" || dev_profile="pixel"
+          "$avdmanager" create avd --force -n test_avd \
             -k "system-images;android-35;google_apis;x86_64" \
-            -d pixel_6
+            -d "$dev_profile" <<< "no"
           nohup "$emulator_bin" -avd test_avd \
             -no-window -no-audio -no-boot-anim -no-snapshot \
             -gpu swiftshader_indirect -cores 2 -memory 2048 \
@@ -404,8 +406,8 @@ jobs:
               tail -n 200 /tmp/emulator.log >&2 || true
               exit 1
             fi
-            if [ "$("$adb_bin" get-state 2>/dev/null | tr -d '\r')" = "device" ] &&
-               [ "$("$adb_bin" shell getprop sys.boot_completed 2>/dev/null | tr -d '\r')" = "1" ]; then
+            if [ "$(timeout 10 "$adb_bin" get-state 2>/dev/null | tr -d '\r')" = "device" ] &&
+               [ "$(timeout 10 "$adb_bin" shell getprop sys.boot_completed 2>/dev/null | tr -d '\r')" = "1" ]; then
               break
             fi
             if [ "$SECONDS" -ge "$deadline" ]; then
@@ -426,10 +428,12 @@ jobs:
           if [ "${{ job.status }}" != "success" ]; then
             echo "=== 模拟器日志尾部 ==="
             tail -n 200 /tmp/emulator.log 2>/dev/null || true
-            echo "=== logcat 尾部 ==="
-            "$adb_bin" logcat -d -t 100 2>/dev/null || true
+            if [ "$(timeout 5 "$adb_bin" get-state 2>/dev/null | tr -d '\r')" = "device" ]; then
+              echo "=== logcat 尾部 ==="
+              timeout 10 "$adb_bin" logcat -d -t 100 2>/dev/null || true
+            fi
           fi
-          "$adb_bin" emu kill 2>/dev/null || true
+          timeout 10 "$adb_bin" emu kill 2>/dev/null || true
           if [ -f /tmp/emulator.pid ]; then
             emu_pid=$(cat /tmp/emulator.pid)
             for _ in $(seq 1 10); do
@@ -439,7 +443,7 @@ jobs:
             kill -9 "$emu_pid" 2>/dev/null || true
           fi
       - name: 确保 Go 缓存目录可读
-        if: always()
+        if: always() && runner.os == 'Linux'
         run: |
           mkdir -p "${{ steps.goenv.outputs.mod }}" "${{ steps.goenv.outputs.build }}"
           chmod -R u+rwX "${{ steps.goenv.outputs.mod }}" "${{ steps.goenv.outputs.build }}" || true
