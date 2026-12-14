@@ -1,0 +1,205 @@
+// @vitest-environment jsdom
+//
+// 面板数据启动去重与不可见延迟补拉的回归测试。
+//
+// 输入：冷启动信号（首次 onConnect + connecting→connected 跃迁）、
+//       不可见期间的推送事件、恢复可见后的 visibilitychange/focus
+// 输出：getState/listFiles/getSettings/getDownloads 的调用次数
+// 预期：冷启动只拉一轮；隐藏期间零请求只攒脏标记，
+//       可见时合并补拉一轮且 focus 不重复拉；重连恢复照常全量刷新喵
+import { act, cleanup, renderHook } from '@testing-library/react';
+import { afterEach, beforeEach, describe, expect, it, vi, type Mock } from 'vitest';
+import type { Translations } from '../utils/i18n';
+import type { PushTopic } from '../events';
+
+const push = vi.hoisted(() => ({
+  handlers: null as Partial<Record<PushTopic, () => void>> | null,
+  opts: null as { onConnect?: () => void; onError?: () => void } | null,
+}));
+
+vi.mock('../api', () => ({
+  getState: vi.fn(),
+  getSettings: vi.fn(),
+  listFiles: vi.fn(),
+}));
+
+vi.mock('../events', () => ({
+  subscribePush: vi.fn(
+    (handlers: Partial<Record<PushTopic, () => void>>, opts: { onConnect?: () => void; onError?: () => void }) => {
+      push.handlers = handlers;
+      push.opts = opts;
+      return vi.fn();
+    }
+  ),
+}));
+
+import { getSettings, getState, listFiles } from '../api';
+import { usePanelData } from './usePanelData';
+
+const translations = {
+  errors: {
+    state: '状态失败 {{message}}',
+    files: '文件失败 {{volume}} {{message}}',
+    settings: '设置失败 {{message}}',
+    connection: '连接断开',
+  },
+} as unknown as Translations;
+
+const connectedState = {
+  volumes: [{ name: 'v1', title: '', entries: 1, used: 0 }],
+  status: { state_code: 'connected' },
+};
+
+// flush 推完微任务链并按需推进假时钟，让节流尾巴有机会执行喵
+async function flush(ms = 0): Promise<void> {
+  await act(async () => {
+    await vi.advanceTimersByTimeAsync(ms);
+  });
+  await act(async () => {
+    for (let i = 0; i < 30; i++) await Promise.resolve();
+  });
+}
+
+function setHidden(hidden: boolean): void {
+  Object.defineProperty(document, 'hidden', { configurable: true, get: () => hidden });
+  Object.defineProperty(document, 'visibilityState', {
+    configurable: true,
+    get: () => (hidden ? 'hidden' : 'visible'),
+  });
+}
+
+function mountPanel(reloadDownloads: Mock) {
+  return renderHook(() =>
+    usePanelData({
+      tRef: { current: translations },
+      localeRef: { current: 'zh-CN' },
+      setProblem: vi.fn(),
+      clearProblem: vi.fn(),
+      reloadDownloads,
+    })
+  );
+}
+
+describe('usePanelData 启动去重与隐藏补拉', () => {
+  let reloadDownloads: Mock;
+
+  beforeEach(() => {
+    vi.useFakeTimers();
+    setHidden(false);
+    push.handlers = null;
+    push.opts = null;
+    (getState as Mock).mockImplementation(async () => connectedState);
+    (listFiles as Mock).mockImplementation(async () => []);
+    (getSettings as Mock).mockImplementation(async () => ({ schema: [], values: {}, rawConfigText: '' }));
+    reloadDownloads = vi.fn(async () => {});
+  });
+
+  afterEach(() => {
+    cleanup();
+    vi.useRealTimers();
+    vi.clearAllMocks();
+  });
+
+  it('冷启动只拉一轮：首次 onConnect 与状态跃迁不重复请求', async () => {
+    mountPanel(reloadDownloads);
+    await flush();
+
+    expect(getState).toHaveBeenCalledTimes(1);
+    expect(listFiles).toHaveBeenCalledTimes(1);
+    expect(getSettings).toHaveBeenCalledTimes(1);
+
+    // 模拟网页版 ready 晚到（首次连接信号）：仍不重复首拉喵
+    await act(async () => {
+      push.opts?.onConnect?.();
+    });
+    await flush();
+
+    expect(getState).toHaveBeenCalledTimes(1);
+    expect(listFiles).toHaveBeenCalledTimes(1);
+    expect(getSettings).toHaveBeenCalledTimes(1);
+  });
+
+  it('重连后的 onConnect 触发全量刷新', async () => {
+    mountPanel(reloadDownloads);
+    await flush();
+    await act(async () => {
+      push.opts?.onConnect?.();
+    });
+    await flush();
+    expect(listFiles).toHaveBeenCalledTimes(1);
+
+    await act(async () => {
+      push.opts?.onConnect?.();
+    });
+    await flush(1500);
+
+    expect(getState).toHaveBeenCalledTimes(2);
+    expect(listFiles).toHaveBeenCalledTimes(2);
+    expect(reloadDownloads).toHaveBeenCalledTimes(1);
+  });
+
+  it('不可见期间推送只攒脏标记，可见时合并补拉且 focus 不双拉', async () => {
+    mountPanel(reloadDownloads);
+    await flush();
+    const baseState = (getState as Mock).mock.calls.length;
+    const baseFiles = (listFiles as Mock).mock.calls.length;
+    const baseSettings = (getSettings as Mock).mock.calls.length;
+
+    setHidden(true);
+    await act(async () => {
+      push.handlers?.status?.();
+      push.handlers?.progress?.();
+      push.handlers?.config?.();
+      push.handlers?.status?.();
+    });
+    await flush(2000);
+
+    expect(getState).toHaveBeenCalledTimes(baseState);
+    expect(listFiles).toHaveBeenCalledTimes(baseFiles);
+    expect(getSettings).toHaveBeenCalledTimes(baseSettings);
+    expect(reloadDownloads).not.toHaveBeenCalled();
+
+    setHidden(false);
+    await act(async () => {
+      document.dispatchEvent(new Event('visibilitychange'));
+    });
+    await flush();
+
+    expect(getState).toHaveBeenCalledTimes(baseState + 1);
+    expect(listFiles).toHaveBeenCalledTimes(baseFiles + 1);
+    expect(getSettings).toHaveBeenCalledTimes(baseSettings + 1);
+    expect(reloadDownloads).toHaveBeenCalledTimes(1);
+
+    // focus 紧随其后：脏标记已清，去重窗口内不再补拉喵
+    await act(async () => {
+      window.dispatchEvent(new Event('focus'));
+    });
+    await flush();
+    expect(getState).toHaveBeenCalledTimes(baseState + 1);
+    expect(listFiles).toHaveBeenCalledTimes(baseFiles + 1);
+  });
+
+  it('reconnecting 恢复到 connected 时自动补拉', async () => {
+    mountPanel(reloadDownloads);
+    await flush();
+    const baseFiles = (listFiles as Mock).mock.calls.length;
+
+    (getState as Mock).mockImplementation(async () => ({
+      volumes: [{ name: 'v1', title: '', entries: 1, used: 0 }],
+      status: { state_code: 'reconnecting' },
+    }));
+    await act(async () => {
+      push.handlers?.status?.();
+    });
+    await flush();
+
+    (getState as Mock).mockImplementation(async () => connectedState);
+    await act(async () => {
+      push.handlers?.progress?.();
+    });
+    await flush(2500);
+
+    expect((listFiles as Mock).mock.calls.length).toBeGreaterThan(baseFiles);
+    expect(reloadDownloads).toHaveBeenCalled();
+  });
+});

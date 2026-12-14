@@ -1,0 +1,118 @@
+// @vitest-environment jsdom
+//
+// 上传分片直发 Blob 的回归测试（Wails #6530）。
+//
+// 输入：大于一个分片（4 MiB）的 File
+// 输出：每片的请求体与进度回调
+// 预期：XHR 收到的是 Blob 而非 ArrayBuffer，不做整块拷贝；
+//       缩略图 PUT 的 body 同样是 Blob；进度最终到达 1 喵
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+
+vi.mock('./utils/videoThumb', () => ({
+  makeVideoThumb: vi.fn(async () => new Blob(['thumb'], { type: 'image/jpeg' })),
+  thumbScale: () => 1,
+  THUMB_MAX_PIXELS: 1,
+}));
+
+import { uploadFile } from './api';
+
+interface FetchCall {
+  url: string;
+  init?: RequestInit;
+}
+
+// FakeXHR 只记录请求体并回一个确认 offset；进度按整片 loaded 触发一次喵
+class FakeXHR {
+  static instances: FakeXHR[] = [];
+
+  method = '';
+  url = '';
+  headers: Record<string, string> = {};
+  body: unknown = null;
+  status = 0;
+  responseText = '';
+  onload: (() => void) | null = null;
+  onerror: (() => void) | null = null;
+  onabort: (() => void) | null = null;
+  upload: { onprogress: ((ev: { lengthComputable: boolean; loaded: number }) => void) | null } = { onprogress: null };
+
+  open(method: string, url: string): void {
+    this.method = method;
+    this.url = url;
+  }
+
+  setRequestHeader(key: string, value: string): void {
+    this.headers[key] = value;
+  }
+
+  send(body: unknown): void {
+    this.body = body;
+    FakeXHR.instances.push(this);
+    const size = body instanceof Blob ? body.size : 0;
+    const offset = Number(new URLSearchParams(this.url.split('?')[1] ?? '').get('offset') ?? 0);
+    this.status = 200;
+    this.responseText = JSON.stringify({ offset: offset + size });
+    this.upload.onprogress?.({ lengthComputable: true, loaded: size });
+    queueMicrotask(() => this.onload?.());
+  }
+
+  abort(): void {
+    this.onabort?.();
+  }
+}
+
+describe('uploadFile 分片直发 Blob', () => {
+  const fetchCalls: FetchCall[] = [];
+
+  beforeEach(() => {
+    FakeXHR.instances = [];
+    fetchCalls.length = 0;
+    vi.stubGlobal('XMLHttpRequest', FakeXHR);
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        fetchCalls.push({ url, init });
+        if (url.includes('/api/upload/init')) return new Response(JSON.stringify({ id: 'sess-1' }), { status: 200 });
+        if (url.includes('/api/upload/commit')) return new Response(JSON.stringify({ path: 'v1/big.bin', job: 0 }), { status: 200 });
+        return new Response(JSON.stringify({}), { status: 200 });
+      })
+    );
+  });
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    vi.restoreAllMocks();
+  });
+
+  it('每片都以 Blob 发送而不是 ArrayBuffer 整块拷贝', async () => {
+    const chunkSize = 4 << 20;
+    const file = new File([new Uint8Array(chunkSize + 10)], 'big.bin', { type: 'application/octet-stream' });
+    const onProgress = vi.fn();
+
+    const result = await uploadFile('v1', '/', '', 'big.bin', file, onProgress);
+
+    expect(result.path).toBe('v1/big.bin');
+    expect(FakeXHR.instances).toHaveLength(2);
+    for (const xhr of FakeXHR.instances) {
+      expect(xhr.method).toBe('PUT');
+      expect(xhr.body).toBeInstanceOf(Blob);
+      expect(xhr.body instanceof ArrayBuffer).toBe(false);
+    }
+    expect((FakeXHR.instances[0]!.body as Blob).size).toBe(chunkSize);
+    expect((FakeXHR.instances[1]!.body as Blob).size).toBe(10);
+    expect(onProgress).toHaveBeenCalledWith(1);
+  });
+
+  it('缩略图 PUT 直接以 Blob 作为 body 发送', async () => {
+    const file = new File(['abc'], 'clip.mp4', { type: 'video/mp4' });
+
+    await uploadFile('v1', '/', '', 'clip.mp4', file);
+
+    const thumb = fetchCalls.find((c) => c.url.includes('/api/upload/thumb'));
+    expect(thumb).toBeDefined();
+    expect(thumb!.init?.method).toBe('PUT');
+    expect(thumb!.init?.body).toBeInstanceOf(Blob);
+    expect((thumb!.init!.body as Blob).size).toBe(5);
+  });
+});

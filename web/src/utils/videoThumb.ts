@@ -97,5 +97,8 @@ export async function makeVideoThumb(file: File): Promise<Blob | null> {
     return null;
   } finally {
     URL.revokeObjectURL(url);
+    // 与 poster.ts 一致：摘掉 src 并 load() 让浏览器立即释放解码缓冲喵
+    video.removeAttribute('src');
+    video.load();
   }
 }

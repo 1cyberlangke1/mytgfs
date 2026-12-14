@@ -146,6 +146,13 @@ export function usePanelData(p: {
   const onConnectedRef = useRef<() => void>(() => {});
   const downloadSpeed = useRef(new Map<string, { bytes: number; at: number }>());
   const restoredFolder = useRef<string | null>(null);
+  // initialLoadRef 是启动首拉的单飞承诺：onConnect 与 effect 首拉共用，只做一次喵
+  const initialLoadRef = useRef<Promise<void> | null>(null);
+  // connectCountRef 数 onConnect 次数：第一次是冷启动，后续才是重连喵
+  const connectCountRef = useRef(0);
+  // dirtyRef 是页面不可见期间攒下的待补拉标记，可见时合并补拉一次并清零喵
+  const dirtyRef = useRef({ status: false, files: false, downloads: false, settings: false });
+  const lastVisibleFlushRef = useRef(0);
 
   const selectVolume = useCallback((id: string) => {
     preferredVolume.current = id;
@@ -179,9 +186,11 @@ export function usePanelData(p: {
       const names = st.volumes.map((v) => v.name);
       setVolumes(st.volumes.map((v) => ({ id: v.name, name: v.name, title: v.title ?? '', cover: v.cover ?? '' })));
       setActiveVolumeId((cur) => pickActiveVolume(preferredVolume.current, cur, names));
-      // 非已连接 → 已连接的跃迁：断线期间错过的变化立刻补拉
+      // 断线恢复才触发 onConnected 补拉；connecting→connected 是冷启动首次连接，
+      // 初始拉取本身已覆盖，不触发可避免 getState/listFiles 重复拉取喵
       const next = connOf(st.status);
-      if (connRef.current !== 'connected' && next === 'connected') onConnectedRef.current();
+      const prev = connRef.current;
+      if (next === 'connected' && prev !== 'connected' && prev !== 'connecting') onConnectedRef.current();
       connRef.current = next;
       setConnectionStatus(next);
       setServerTransfers(sampleDownloads(st.status?.transfers ?? []));
@@ -284,12 +293,42 @@ export function usePanelData(p: {
     const state = throttle(400, () => void reloadState());
     const fileR = throttle(1000, () => void reloadFiles());
     const dl = throttle(400, () => void reloadDownloads());
+    // 页面不可见时不发请求，只攒脏标记；回到可见时由 flushDirty 合并补拉喵
+    const isHidden = () => document.hidden === true || document.visibilityState === 'hidden';
+    const fireState = () => {
+      if (isHidden()) dirtyRef.current.status = true;
+      else state.fire();
+    };
+    const fireFiles = () => {
+      if (isHidden()) dirtyRef.current.files = true;
+      else fileR.fire();
+    };
+    const fireDownloads = () => {
+      if (isHidden()) dirtyRef.current.downloads = true;
+      else dl.fire();
+    };
+    const fireSettings = () => {
+      if (isHidden()) dirtyRef.current.settings = true;
+      else void reloadSettings();
+    };
     const refreshAll = () => {
-      state.fire();
-      fileR.fire();
-      dl.fire();
+      fireState();
+      fireFiles();
+      fireDownloads();
     };
     onConnectedRef.current = refreshAll;
+    // ensureInitialLoad 是冷启动首拉的单飞入口：桌面端 onConnect 同步触发、
+    // 网页端 ready 异步触发、effect 首拉都会走到这里，只执行一次喵
+    const ensureInitialLoad = () => {
+      if (!initialLoadRef.current) {
+        initialLoadRef.current = (async () => {
+          const names = await reloadState();
+          if (names && names.length > 0) await reloadFiles(names);
+          await reloadSettings();
+        })();
+      }
+      return initialLoadRef.current;
+    };
 
     const unsubscribe = subscribePush(
       {
@@ -300,43 +339,64 @@ export function usePanelData(p: {
         // 进度事件只动字节数：文件树没变，重拉整棵树在大卷上纯属白烧
         progress: () => {
           clearProblem('events');
-          state.fire();
-          dl.fire();
+          fireState();
+          fireDownloads();
         },
         config: () => {
-          void reloadSettings();
+          fireSettings();
           refreshAll();
         },
       },
       {
-        onConnect: refreshAll,
+        // 第一次连接只是冷启动信号：走单飞首拉不重复请求；之后是重连，走全量刷新喵
+        onConnect: () => {
+          connectCountRef.current += 1;
+          if (connectCountRef.current === 1) void ensureInitialLoad();
+          else refreshAll();
+        },
         // 断线时浏览器会一直静默重连；不提示的话用户会以为数据是实时的
         onError: () => setProblem('events', tRef.current.errors.connection),
       }
     );
 
-    // 先订阅再首拉：订阅前发生的变化由这次拉取覆盖
-    void (async () => {
-      const names = await reloadState();
-      if (names && names.length > 0) await reloadFiles(names);
-      await reloadSettings();
-    })();
+    // 先订阅再首拉：订阅前发生的变化由这次拉取覆盖；与 onConnect 共用单飞承诺喵
+    void ensureInitialLoad();
 
-    // 窗口重新可见 / 重新聚焦：宿主 webview 可能晚于挂载才显示，补一次状态
-    const onVisible = () => {
-      if (document.visibilityState !== 'visible') return;
+    // flushDirty 把不可见期间攒下的脏标记合并补拉一次并清零；无脏标记返回 false 喵
+    const flushDirty = (): boolean => {
+      if (isHidden()) return false;
+      const d = dirtyRef.current;
+      if (!d.status && !d.files && !d.downloads && !d.settings) return false;
+      dirtyRef.current = { status: false, files: false, downloads: false, settings: false };
+      lastVisibleFlushRef.current = Date.now();
+      if (d.settings) void reloadSettings();
+      if (d.status) state.fire();
+      if (d.files) fileR.fire();
+      if (d.downloads) dl.fire();
+      return true;
+    };
+    const onVisibilityChange = () => {
+      void flushDirty();
+    };
+    // focus 常紧随 visibilitychange：脏标记已被补拉清零后不要再拉一遍；
+    // 无脏标记时保留原有的聚焦补拉（宿主 webview 可能晚于挂载才显示）喵
+    const onFocus = () => {
+      if (isHidden()) return;
+      if (flushDirty()) return;
+      if (Date.now() - lastVisibleFlushRef.current < 1000) return;
+      lastVisibleFlushRef.current = Date.now();
       state.fire();
       fileR.fire();
     };
-    window.addEventListener('focus', onVisible);
-    document.addEventListener('visibilitychange', onVisible);
+    window.addEventListener('focus', onFocus);
+    document.addEventListener('visibilitychange', onVisibilityChange);
 
     return () => {
       state.stop();
       fileR.stop();
       dl.stop();
-      window.removeEventListener('focus', onVisible);
-      document.removeEventListener('visibilitychange', onVisible);
+      window.removeEventListener('focus', onFocus);
+      document.removeEventListener('visibilitychange', onVisibilityChange);
       unsubscribe();
     };
   }, [reloadState, reloadFiles, reloadSettings]);

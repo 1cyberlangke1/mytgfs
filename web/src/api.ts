@@ -251,10 +251,16 @@ export interface UploadResume {
   offset: number;
 }
 
+// putChunk 用 XHR 发一个二进制分片。
+//
+// 输入：会话 id、起始 offset、Blob 分片、总字节数
+// 输出：服务端确认的下一个 offset
+// 预期：直接发 Blob，不先转 ArrayBuffer——WebView2 对 TypedArray/ArrayBuffer
+//       请求体会整块拷贝并阻塞（Wails #6530），Blob 走流式引用无此拷贝喵
 function putChunk(
   id: string,
   offset: number,
-  body: ArrayBuffer,
+  body: Blob,
   total: number,
   onProgress?: (ratio: number) => void,
   signal?: AbortSignal
@@ -278,7 +284,7 @@ function putChunk(
       }
       if (xhr.status >= 200 && xhr.status < 300) {
         const next = (payload as { offset?: number } | null)?.offset;
-        resolve(typeof next === 'number' ? next : offset + body.byteLength);
+        resolve(typeof next === 'number' ? next : offset + body.size);
         return;
       }
       reject(new ApiError(asMessage(payload) || `upload failed (${xhr.status})`, xhr.status));
@@ -303,7 +309,7 @@ async function putUploadThumb(id: string, blob: Blob): Promise<void> {
   await request(`/api/upload/thumb?id=${encodeURIComponent(id)}`, {
     method: 'PUT',
     headers: { 'Content-Type': 'image/jpeg' },
-    body: await blob.arrayBuffer(),
+    body: blob,
   });
 }
 
@@ -330,8 +336,9 @@ export async function uploadFile(
   try {
     while (offset < file.size) {
       const end = Math.min(offset + UPLOAD_CHUNK, file.size);
-      const bytes = await file.slice(offset, end).arrayBuffer();
-      offset = await putChunk(session.id, offset, bytes, file.size, onProgress, signal);
+      // 直接发 File.slice 的 Blob：不再 arrayBuffer() 整块拷贝一份 4 MiB 副本喵
+      const chunk = file.slice(offset, end);
+      offset = await putChunk(session.id, offset, chunk, file.size, onProgress, signal);
     }
     await thumbTask;
     const done = await request<{ path: string; job?: number }>(`/api/upload/commit?id=${encodeURIComponent(session.id)}`, { method: 'POST' });
