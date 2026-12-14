@@ -382,15 +382,15 @@ jobs:
             cat /tmp/emulator.log >&2 || true
             exit 1
           fi
-      # 先编 libwails.so，再通过单次 Gradle 调用合并 assembleDebug 与 lintRelease，
-      # 避免两次 Gradle 启动与重复配置开销；lintRelease 仍作为 error 级质量门执行。
-      - name: 构建安卓 e2e 包并执行 release lint
+      # 先编 libwails.so，再通过单次 Gradle 调用合并 testDebugUnitTest、assembleDebug 与 lintRelease，
+      # 避免多次 Gradle 启动与重复配置开销；JVM 单测与 lintRelease 均作为质量门强制执行。
+      - name: 运行安卓单测、构建 e2e 包并执行 release lint
         run: |
           set -euo pipefail
           pwsh -NoProfile -File build-android.ps1 -Abi x86_64 -E2E -SkipWebBuild -NoGradle
           ver=$(git describe --tags --always 2>/dev/null || echo dev)
           ver="${ver#v}"
-          sh build/android/gradlew -p build/android assembleDebug lintRelease --build-cache "-PappVersion=$ver"
+          sh build/android/gradlew -p build/android testDebugUnitTest assembleDebug lintRelease --build-cache "-PappVersion=$ver"
           cp -f build/android/app/build/outputs/apk/debug/app-debug.apk build/mytgfs-e2e-android.apk
       - name: 模拟器里跑键盘 e2e
         run: |

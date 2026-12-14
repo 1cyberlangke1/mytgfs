@@ -16,8 +16,6 @@ import android.os.Build;
 import android.os.Bundle;
 import android.os.PowerManager;
 import android.content.pm.PackageManager;
-import android.graphics.Bitmap;
-import android.graphics.BitmapFactory;
 import android.provider.MediaStore;
 import android.provider.OpenableColumns;
 import android.util.Base64;
@@ -41,7 +39,6 @@ import org.json.JSONObject;
 
 import java.io.File;
 import java.io.FileOutputStream;
-import java.io.ByteArrayOutputStream;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.util.ArrayList;
@@ -301,7 +298,7 @@ public class MainActivity extends AppCompatActivity {
                     new java.io.ByteArrayInputStream("{}".getBytes()));
         }
         java.util.Map<String, String> headers = new java.util.HashMap<>();
-        headers.put("Cache-Control", "no-cache");
+        headers.put("Cache-Control", CacheHeaderHelper.cacheControlFor(path, query));
         return new WebResourceResponse(apiMime(fullPath), null, 200, "OK", headers,
                 new java.io.ByteArrayInputStream(data));
     }
@@ -711,19 +708,11 @@ public class MainActivity extends AppCompatActivity {
     @Nullable
     private String makePhotoThumbnail(File file) {
         try {
-            BitmapFactory.Options bounds = new BitmapFactory.Options();
-            bounds.inJustDecodeBounds = true;
-            BitmapFactory.decodeFile(file.getAbsolutePath(), bounds);
-            int sample = 1;
-            while (Math.max(bounds.outWidth, bounds.outHeight) / sample > 640) sample *= 2;
-            BitmapFactory.Options opts = new BitmapFactory.Options();
-            opts.inSampleSize = sample;
-            Bitmap bmp = BitmapFactory.decodeFile(file.getAbsolutePath(), opts);
-            if (bmp == null) return null;
-            ByteArrayOutputStream baos = new ByteArrayOutputStream();
-            bmp.compress(Bitmap.CompressFormat.JPEG, 70, baos);
-            bmp.recycle();
-            return "data:image/jpeg;base64," + Base64.encodeToString(baos.toByteArray(), Base64.NO_WRAP);
+            byte[] jpeg = MediaThumbHelper.generateImageThumb(file, 640);
+            if (jpeg == null || jpeg.length == 0) {
+                return null;
+            }
+            return "data:image/jpeg;base64," + Base64.encodeToString(jpeg, Base64.NO_WRAP);
         } catch (Exception e) {
             return null;
         }
@@ -1239,6 +1228,9 @@ public class MainActivity extends AppCompatActivity {
     @Override
     protected void onResume() {
         super.onResume();
+        if (webView != null) {
+            webView.onResume();
+        }
         if (bridge != null) {
             bridge.onResume();
         }
@@ -1247,8 +1239,21 @@ public class MainActivity extends AppCompatActivity {
     @Override
     protected void onPause() {
         super.onPause();
+        if (webView != null) {
+            webView.onPause();
+        }
         if (bridge != null) {
             bridge.onPause();
+        }
+    }
+
+    @Override
+    public void onTrimMemory(int level) {
+        super.onTrimMemory(level);
+        if (level >= TRIM_MEMORY_UI_HIDDEN || level >= TRIM_MEMORY_RUNNING_LOW) {
+            if (webView != null) {
+                webView.clearCache(false);
+            }
         }
     }
 
