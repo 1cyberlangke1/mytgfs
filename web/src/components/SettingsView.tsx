@@ -142,13 +142,13 @@ function SettingField(p: {
   const labelClass = marked ? 'text-red-600 dark:text-red-400' : 'text-zinc-700 dark:text-zinc-300';
   const controlClass = marked ? 'border-red-500/80 focus-visible:ring-red-500/30 dark:border-red-500/70' : '';
   return (
-    <div className="space-y-1.5">
+    <div className="min-w-0 space-y-1.5">
       <label htmlFor={id} className={`block text-xs font-medium ${labelClass}`}>
         {label}
       </label>
       {def.kind === 'bool' ? (
         <div className="flex items-center gap-2 h-9">
-          <Switch checked={value === 'true'} onCheckedChange={(on) => onChange(on ? 'true' : 'false')} aria-label={label} />
+          <Switch id={id} checked={value === 'true'} onCheckedChange={(on) => onChange(on ? 'true' : 'false')} ariaLabel={label} />
           <span className={`text-xs ${marked ? 'text-red-600 dark:text-red-400' : 'text-zinc-500 dark:text-zinc-400'}`}>
             {value === 'true' ? t.settings.boolOn : t.settings.boolOff}
           </span>
@@ -180,7 +180,7 @@ function SettingField(p: {
           className={`font-mono tabular-nums text-start ${controlClass}`}
         />
       )}
-      <p className={`text-[11px] ${error ? 'text-red-600 dark:text-red-400' : 'text-zinc-500 dark:text-zinc-400'}`}>
+      <p className={`text-[11px] break-words ${error ? 'text-red-600 dark:text-red-400' : 'text-zinc-500 dark:text-zinc-400'}`}>
         {error || hint}
       </p>
     </div>
@@ -216,10 +216,10 @@ function AutostartCard({ t, onNotifyError }: { t: Translations; onNotifyError: (
       <div className="flex items-center justify-between gap-4">
         <div className="min-w-0 space-y-1">
           <p className="text-xs font-medium text-zinc-700 dark:text-zinc-300">{t.settings.autostartLabel}</p>
-          <p className="text-[11px] text-zinc-500 dark:text-zinc-400">{t.settings.autostartHint}</p>
+          <p className="text-[11px] break-words text-zinc-500 dark:text-zinc-400">{t.settings.autostartHint}</p>
         </div>
         <div className="flex items-center gap-2 shrink-0">
-          <Switch checked={enabled === true} disabled={busy} onCheckedChange={toggle} aria-label={t.settings.autostartLabel} />
+          <Switch checked={enabled === true} disabled={busy} onCheckedChange={toggle} ariaLabel={t.settings.autostartLabel} />
           <span className="text-xs text-zinc-500 dark:text-zinc-400">{enabled === true ? t.settings.boolOn : t.settings.boolOff}</span>
         </div>
       </div>
@@ -246,8 +246,7 @@ function NotificationsCard(p: {
   const [androidProgress, setAndroidProgress] = useState(() =>
     resolveBoolSetting(settings.notify_android_progress, settings.values.notify_android_progress)
   );
-  const [busyKey, setBusyKey] = useState<NotifyKey | ''>('');
-  const requestedPermRef = useRef(false);
+  const [busyKeys, setBusyKeys] = useState<Partial<Record<NotifyKey, boolean>>>({});
 
   useEffect(() => {
     setTransferComplete(resolveBoolSetting(settings.notify_transfer_complete, settings.values.notify_transfer_complete));
@@ -260,22 +259,20 @@ function NotificationsCard(p: {
   ]);
 
   const toggle = (key: NotifyKey, on: boolean) => {
-    if (showAndroidProgress && on && !requestedPermRef.current) {
-      if (requestAndroidNotificationPermission()) {
-        requestedPermRef.current = true;
-      }
+    if (showAndroidProgress && on) {
+      requestAndroidNotificationPermission();
     }
     const prev = key === 'notify_transfer_complete' ? transferComplete : androidProgress;
     if (key === 'notify_transfer_complete') setTransferComplete(on);
     else setAndroidProgress(on);
-    setBusyKey(key);
+    setBusyKeys((cur) => ({ ...cur, [key]: true }));
     onSaveSettings({ [key]: on })
       .catch((err) => {
         if (key === 'notify_transfer_complete') setTransferComplete(prev);
         else setAndroidProgress(prev);
         onNotifyError(errText(err));
       })
-      .finally(() => setBusyKey(''));
+      .finally(() => setBusyKeys((cur) => ({ ...cur, [key]: false })));
   };
 
   return (
@@ -285,13 +282,13 @@ function NotificationsCard(p: {
         <div className="flex items-center justify-between gap-4">
           <div className="min-w-0 space-y-1">
             <p className="text-xs font-medium text-zinc-700 dark:text-zinc-300">{t.settings.notifyTransferCompleteLabel}</p>
-            <p className="text-[11px] text-zinc-500 dark:text-zinc-400">{t.settings.notifyTransferCompleteHint}</p>
+            <p className="text-[11px] break-words text-zinc-500 dark:text-zinc-400">{t.settings.notifyTransferCompleteHint}</p>
           </div>
           <div className="flex items-center gap-2 shrink-0">
             <Switch
               id="setting-notify_transfer_complete"
               checked={transferComplete}
-              disabled={busyKey === 'notify_transfer_complete'}
+              disabled={Boolean(busyKeys.notify_transfer_complete)}
               onCheckedChange={(on) => toggle('notify_transfer_complete', on)}
               ariaLabel={t.settings.notifyTransferCompleteLabel}
             />
@@ -304,13 +301,13 @@ function NotificationsCard(p: {
           <div className="flex items-center justify-between gap-4">
             <div className="min-w-0 space-y-1">
               <p className="text-xs font-medium text-zinc-700 dark:text-zinc-300">{t.settings.notifyAndroidProgressLabel}</p>
-              <p className="text-[11px] text-zinc-500 dark:text-zinc-400">{t.settings.notifyAndroidProgressHint}</p>
+              <p className="text-[11px] break-words text-zinc-500 dark:text-zinc-400">{t.settings.notifyAndroidProgressHint}</p>
             </div>
             <div className="flex items-center gap-2 shrink-0">
               <Switch
                 id="setting-notify_android_progress"
                 checked={androidProgress}
-                disabled={busyKey === 'notify_android_progress'}
+                disabled={Boolean(busyKeys.notify_android_progress)}
                 onCheckedChange={(on) => toggle('notify_android_progress', on)}
                 ariaLabel={t.settings.notifyAndroidProgressLabel}
               />
@@ -369,7 +366,7 @@ function ThumbnailsCard(p: {
       <div className="flex items-center justify-between gap-4">
         <div className="min-w-0 space-y-1">
           <p className="text-xs font-medium text-zinc-700 dark:text-zinc-300">{t.settings.backfillThumbOnDownloadLabel}</p>
-          <p className="text-[11px] text-zinc-500 dark:text-zinc-400">{t.settings.backfillThumbOnDownloadHint}</p>
+          <p className="text-[11px] break-words text-zinc-500 dark:text-zinc-400">{t.settings.backfillThumbOnDownloadHint}</p>
         </div>
         <div className="flex items-center gap-2 shrink-0">
           <Switch

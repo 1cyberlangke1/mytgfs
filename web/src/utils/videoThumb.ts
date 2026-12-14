@@ -12,6 +12,10 @@ const THUMB_QUALITY = 0.55;
 const THUMB_TIMEOUT_MS = 6000;
 const IMAGE_THUMB_MAX_EDGE = 320;
 const IMAGE_HEADER_PROBE_BYTES = 64 << 10;
+// TypeError 回退与无法探测尺寸时的安全上限，避免在浏览器里无界解码超大/超长图片
+const MAX_SAFE_FALLBACK_PIXELS = 2048 * 2048;
+const MAX_SAFE_FALLBACK_BYTES = 4 << 20;
+const MAX_UNKNOWN_PROBE_BYTES = 8 << 20;
 
 // thumbScale 按预算反推等比缩放比例。
 //
@@ -54,7 +58,48 @@ function isImageFile(file: File): boolean {
   );
 }
 
+// readExifOrientation 从 JPEG APP1 (Exif) 段中解析 TIFF IFD0 的 Orientation 标签（0x0112）。
+function readExifOrientation(bytes: Uint8Array, view: DataView, segStart: number, segEnd: number): number {
+  // segStart 指向段长之后的 2 字节（即 payload 起点）
+  const payload = segStart + 2;
+  if (payload + 14 > segEnd) return 1;
+  // "Exif\0\0"
+  if (
+    bytes[payload] !== 0x45 ||
+    bytes[payload + 1] !== 0x78 ||
+    bytes[payload + 2] !== 0x69 ||
+    bytes[payload + 3] !== 0x66 ||
+    bytes[payload + 4] !== 0x00 ||
+    bytes[payload + 5] !== 0x00
+  ) {
+    return 1;
+  }
+  const tiff = payload + 6;
+  const b0 = bytes[tiff];
+  const b1 = bytes[tiff + 1];
+  let littleEndian: boolean;
+  if (b0 === 0x49 && b1 === 0x49) littleEndian = true;
+  else if (b0 === 0x4d && b1 === 0x4d) littleEndian = false;
+  else return 1;
+
+  if (view.getUint16(tiff + 2, littleEndian) !== 0x002a) return 1;
+  const ifdOffset = view.getUint32(tiff + 4, littleEndian);
+  const ifdStart = tiff + ifdOffset;
+  if (ifdStart < tiff || ifdStart + 2 > segEnd) return 1;
+
+  const entries = view.getUint16(ifdStart, littleEndian);
+  for (let i = 0; i < entries; i += 1) {
+    const entry = ifdStart + 2 + i * 12;
+    if (entry + 12 > segEnd) break;
+    if (view.getUint16(entry, littleEndian) === 0x0112) {
+      return view.getUint16(entry + 8, littleEndian);
+    }
+  }
+  return 1;
+}
+
 // probeImageDimensions 仅读取前 64KB 文件头解析常见图片格式（PNG/GIF/WebP/JPEG）的原始宽高，
+// JPEG 还会解析 EXIF Orientation（0x0112）并对 5-8 方向交换宽高，
 // 以便在 createImageBitmap 解码阶段直接传入精确的 resizeWidth/resizeHeight。
 async function probeImageDimensions(file: File): Promise<{ width: number; height: number } | null> {
   try {
@@ -115,9 +160,12 @@ async function probeImageDimensions(file: File): Promise<{ width: number; height
       }
     }
 
-    // JPEG: SOI (0xFF 0xD8) 后扫描 SOF0..SOF15（排除 DHT/DAC/JPG）
+    // JPEG: SOI (0xFF 0xD8) 后扫描 APP1 (EXIF 方向) 与 SOF0..SOF15（排除 DHT/DAC/JPG）
     if (bytes[0] === 0xff && bytes[1] === 0xd8) {
       let offset = 2;
+      let orientation = 1;
+      let hasExif = false;
+      let dims: { width: number; height: number } | null = null;
       while (offset + 4 < buf.byteLength) {
         if (bytes[offset] !== 0xff) break;
         while (offset < buf.byteLength && bytes[offset] === 0xff) offset += 1;
@@ -128,17 +176,27 @@ async function probeImageDimensions(file: File): Promise<{ width: number; height
         if (offset + 2 > buf.byteLength) break;
         const segLen = view.getUint16(offset, false);
         if (segLen < 2 || offset + segLen > buf.byteLength) break;
+        if (marker === 0xe1 && !hasExif) {
+          orientation = readExifOrientation(bytes, view, offset, offset + segLen);
+          hasExif = true;
+        }
         const isSOF =
           (marker >= 0xc0 && marker <= 0xc3) ||
           (marker >= 0xc5 && marker <= 0xc7) ||
           (marker >= 0xc9 && marker <= 0xcb) ||
           (marker >= 0xcd && marker <= 0xcf);
-        if (isSOF && segLen >= 7) {
+        if (isSOF && segLen >= 7 && !dims) {
           const height = view.getUint16(offset + 3, false);
           const width = view.getUint16(offset + 5, false);
-          return width > 0 && height > 0 ? { width, height } : null;
+          if (width > 0 && height > 0) dims = { width, height };
         }
+        if (dims && hasExif) break;
         offset += segLen;
+      }
+      if (dims) {
+        return orientation >= 5 && orientation <= 8
+          ? { width: dims.height, height: dims.width }
+          : dims;
       }
     }
 
@@ -146,6 +204,40 @@ async function probeImageDimensions(file: File): Promise<{ width: number; height
   } catch {
     return null;
   }
+}
+
+// decodeBitmapWithTimeout 用 THUMB_TIMEOUT_MS 保护 createImageBitmap，超时后若迟到解析则立即 close。
+function decodeBitmapWithTimeout(
+  file: File,
+  opts?: ImageBitmapOptions
+): Promise<ImageBitmap> {
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      reject(new Error('timeout'));
+    }, THUMB_TIMEOUT_MS);
+
+    const pending = opts ? createImageBitmap(file, opts) : createImageBitmap(file);
+    pending.then(
+      (bmp) => {
+        if (settled) {
+          bmp?.close?.();
+          return;
+        }
+        settled = true;
+        clearTimeout(timer);
+        resolve(bmp);
+      },
+      (err) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        reject(err);
+      }
+    );
+  });
 }
 
 // once 等一次事件；超时就 reject，避免坏文件把上传卡死。
@@ -232,10 +324,13 @@ export async function makeImageThumb(file: File): Promise<Blob | null> {
     let bitmap: ImageBitmap | null = null;
     try {
       const probed = await probeImageDimensions(file);
-      const opts: ImageBitmapOptions = probed
+      // 无法探测尺寸且文件较大时直接放弃，避免仅按宽缩放导致超长图无界解码，交由服务端/原生处理
+      if (!probed && file.size > MAX_UNKNOWN_PROBE_BYTES) return null;
+      const target = probed ? imageThumbDimensions(probed.width, probed.height) : null;
+      const opts: ImageBitmapOptions = target
         ? {
-            resizeWidth: imageThumbDimensions(probed.width, probed.height).width,
-            resizeHeight: imageThumbDimensions(probed.width, probed.height).height,
+            resizeWidth: target.width,
+            resizeHeight: target.height,
             resizeQuality: 'medium',
           }
         : {
@@ -243,10 +338,16 @@ export async function makeImageThumb(file: File): Promise<Blob | null> {
             resizeQuality: 'medium',
           };
       try {
-        bitmap = await createImageBitmap(file, opts);
+        bitmap = await decodeBitmapWithTimeout(file, opts);
       } catch (err) {
         if (err instanceof TypeError) {
-          bitmap = await createImageBitmap(file);
+          // 仅对已确认的小图回退无 options 解码；大图或未知尺寸直接返回 null，避免 OOM
+          const canSafeFallback =
+            probed !== null &&
+            probed.width * probed.height <= MAX_SAFE_FALLBACK_PIXELS &&
+            file.size <= MAX_SAFE_FALLBACK_BYTES;
+          if (!canSafeFallback) return null;
+          bitmap = await decodeBitmapWithTimeout(file);
         } else {
           throw err;
         }

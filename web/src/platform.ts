@@ -73,6 +73,7 @@ export const platformCaps = {
 interface WailsJsBridge {
   openFile?: (path: string) => void;
   exportToDownloads?: (path: string) => boolean;
+  requestNotificationPermission?: () => void;
 }
 
 // openNativeFile 让系统用默认应用打开沙盒里的文件。
@@ -101,14 +102,9 @@ export function exportNativeFile(path: string): boolean {
   return bridge.exportToDownloads(path) === true;
 }
 
-interface AndroidNotificationBridge {
-  requestNotificationPermission?: () => void;
-}
-
 // requestAndroidNotificationPermission 在安卓宿主首次开启通知开关时请求系统权限。
 export function requestAndroidNotificationPermission(): boolean {
-  if (typeof window === 'undefined') return false;
-  const bridge = (window as unknown as { mytgfsAndroid?: AndroidNotificationBridge }).mytgfsAndroid;
+  const bridge = nativeBridge<WailsJsBridge>();
   if (typeof bridge?.requestNotificationPermission !== 'function') return false;
   bridge.requestNotificationPermission();
   return true;

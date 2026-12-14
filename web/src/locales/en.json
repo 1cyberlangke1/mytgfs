@@ -276,7 +276,7 @@
     "invalidNumber": "{field} must be an integer",
     "invalidRange": "{field} must be between {min} and {max}",
     "invalidOption": "{field} must be one of {options}",
-    "invalidTooLong": "{field} must be at most 64 characters",
+    "invalidTooLong": "{field} must be at most {max} characters",
     "saveCard": "Save",
     "savedCard": "Saved",
     "autostartTitle": "Startup",

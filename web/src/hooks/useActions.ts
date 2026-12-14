@@ -17,6 +17,7 @@ import {
   removeDownload,
   removeItems,
   resumeDownload,
+  type ApiPathFailure,
   setCover,
   setVolumeTitle,
   startDownload,
@@ -258,6 +259,20 @@ export function useFileActions(p: {
     ).catch(() => undefined);
   };
 
+  const formatBatchFailures = (failed: ApiPathFailure[], rejected: unknown[]): string => {
+    const parts: string[] = [];
+    for (const item of failed) {
+      if (item.path && item.error) parts.push(`${item.path}: ${item.error}`);
+      else if (item.error) parts.push(item.error);
+      else if (item.path) parts.push(item.path);
+    }
+    for (const err of rejected) {
+      const msg = errText(err);
+      if (msg) parts.push(msg);
+    }
+    return parts.join('; ');
+  };
+
   // 改名/移动：同一父目录只改末段，跨目录用目标目录 + 新名
   const handleRenameMoveItem = (itemId: string, newName: string, targetParentId: string | null) => {
     const item = files.find((f) => f.id === itemId);
@@ -271,7 +286,13 @@ export function useFileActions(p: {
     void withFeedback(
       t.files.savingChange,
       t.files.itemMovedRenamedToast,
-      async () => { await moveItems(item.volumeId, [itemId], targetDir, dest); await reloadFiles([item.volumeId]); },
+      async () => {
+        const res = await moveItems(item.volumeId, [itemId], targetDir, dest);
+        await reloadFiles([item.volumeId]);
+        if (res.failed && res.failed.length > 0) {
+          throw new Error(formatBatchFailures(res.failed, []));
+        }
+      },
       pushToast,
       dismissToast
     ).catch(() => undefined);
@@ -288,8 +309,22 @@ export function useFileActions(p: {
         tRef.current.files.savingChange,
         tRef.current.files.itemMovedRenamedToast,
         async () => {
-          await Promise.all(Array.from(byVol.entries()).map(([vol, ids]) => moveItems(vol, ids, targetParentId || '/')));
+          const settled = await Promise.allSettled(
+            Array.from(byVol.entries()).map(([vol, ids]) => moveItems(vol, ids, targetParentId || '/'))
+          );
           await reloadFiles([...byVol.keys()]);
+          const failed: ApiPathFailure[] = [];
+          const rejected: unknown[] = [];
+          for (const res of settled) {
+            if (res.status === 'fulfilled') {
+              if (res.value.failed?.length) failed.push(...res.value.failed);
+            } else {
+              rejected.push(res.reason);
+            }
+          }
+          if (failed.length > 0 || rejected.length > 0) {
+            throw new Error(formatBatchFailures(failed, rejected));
+          }
         },
         pushToast,
         dismissToast
@@ -308,8 +343,22 @@ export function useFileActions(p: {
       t.files.deletingItems,
       t.files.deletedToast,
       async () => {
-        await Promise.all(Array.from(byVol.entries()).map(([vol, ids]) => removeItems(vol, ids)));
+        const settled = await Promise.allSettled(
+          Array.from(byVol.entries()).map(([vol, ids]) => removeItems(vol, ids))
+        );
         await reloadFiles([...byVol.keys()]);
+        const failed: ApiPathFailure[] = [];
+        const rejected: unknown[] = [];
+        for (const res of settled) {
+          if (res.status === 'fulfilled') {
+            if (res.value.failed?.length) failed.push(...res.value.failed);
+          } else {
+            rejected.push(res.reason);
+          }
+        }
+        if (failed.length > 0 || rejected.length > 0) {
+          throw new Error(formatBatchFailures(failed, rejected));
+        }
       },
       pushToast,
       dismissToast

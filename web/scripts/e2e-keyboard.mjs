@@ -1019,26 +1019,51 @@ try {
   });
   check('Esc 退出搜索并回到列表', searchCleared === 'list');
 
-  // 5.5 工具栏里连续按 →：每一步焦点都必须换到下一项，
-  //     经过下拉框时左右键要能把焦点带出来（下拉只吃上下键）
-  await walkUntil('ArrowUp', (i) => i.kind !== 'list', 14);
+  // 5.5 工具栏里连续按 →：先走到当前工具栏行最左端，再向右步进；
+  //     经过下拉框时左右键要能把焦点带出来（下拉只吃上下键），窄屏换行时按同排右侧真实控件数判定
+  await enterToolbar();
+  for (let i = 0; i < 10; i += 1) {
+    const cur = await focusInfo();
+    await key('ArrowLeft');
+    const next = await focusInfo();
+    if (next.id === cur.id) break;
+  }
+  const countRightPeers = () =>
+    evaluate(`(() => {
+      const cur = document.activeElement;
+      if (!cur || cur === document.body) return 0;
+      const cr = cur.getBoundingClientRect();
+      const midY = (cr.top + cr.bottom) / 2;
+      const nodes = [...document.querySelectorAll('button,input,select,a[href],[tabindex]')].filter((el) => {
+        if (el === cur || el.disabled) return false;
+        if (el.closest('nav[aria-label]') || el.hasAttribute('aria-keyshortcuts')) return false;
+        const r = el.getBoundingClientRect();
+        if (r.width <= 0 || r.height <= 0) return false;
+        const cy = (r.top + r.bottom) / 2;
+        return r.left >= cr.right - 2 && Math.abs(cy - midY) <= Math.max(cr.height, r.height);
+      });
+      return nodes.length;
+    })()`);
   const before = await focusInfo();
+  const initialRightPeers = await countRightPeers();
   const steps = [];
   let stuck = '';
   for (let i = 0; i < 10; i += 1) {
     const from = await focusInfo();
+    const hasRight = (await countRightPeers()) > 0;
     await key('ArrowRight');
     const to = await focusInfo();
     if (to.id === from.id) {
-      // 到了这一行最后一个控件，右边没有候选是正常结束；
-      // 只有卡在下拉/输入框上走不掉才算回归
-      if (from.kind === 'select' || from.kind === 'input') stuck = from.id + ' 卡住走不掉';
+      // 到了这一行最后一个控件，右边没有同排候选是正常结束；
+      // 只有右侧确实还有同排控件却卡在下拉/输入框上走不掉才算回归
+      if (hasRight && (from.kind === 'select' || from.kind === 'input')) stuck = from.id + ' 卡住走不掉';
       break;
     }
     steps.push(from.id + '→' + to.id);
   }
+  const expectedSteps = isAndroid ? Math.min(3, initialRightPeers) : Math.min(3, Math.max(1, initialRightPeers));
   check('工具栏连续 → 不卡住（含下拉框）', stuck === '', stuck || steps.join(' | '));
-  check('连续 → 至少走过三个控件', steps.length >= 3, String(steps.length));
+  check('连续 → 至少走过同排右侧控件', steps.length >= expectedSteps, `${steps.length}/${expectedSteps}`);
   check('连续步进起点在工具栏', before.kind === 'input' || before.kind === 'select' || before.kind === 'other', JSON.stringify(before));
 
   // 5.6 连续反向走回搜索框，验证反向同样通（手机工具栏换行，方向同 5.2）
@@ -1170,7 +1195,7 @@ try {
     const planOpen = await waitFor('上传清单打开', () =>
       evaluate(`(() => {
         const d = document.querySelector('dialog[open]');
-        return !!d && (d.textContent || '').includes('准备上传');
+        return !!d && /准备上传|Ready to upload/i.test(d.textContent || '');
       })()`)
     );
     check('选文件后先出上传清单', planOpen === true);
@@ -1178,7 +1203,7 @@ try {
     const started = await evaluate(`(() => {
       const d = document.querySelector('dialog[open]');
       if (!d) return false;
-      const btn = [...d.querySelectorAll('button')].find((b) => (b.textContent || '').trim() === '开始上传');
+      const btn = [...d.querySelectorAll('button')].find((b) => /^(开始上传|Start upload)$/i.test((b.textContent || '').trim()));
       if (!btn) return false;
       btn.click();
       return true;
@@ -1188,7 +1213,7 @@ try {
     const conflictOpen = await waitFor('同名冲突弹窗打开', () =>
       evaluate(`(() => {
         const d = document.querySelector('dialog[open]');
-        return !!d && (d.textContent || '').includes('有同名文件');
+        return !!d && /有同名文件|Names already in use/i.test(d.textContent || '');
       })()`)
     );
     check('同名文件弹出冲突选择', conflictOpen === true);
@@ -1202,7 +1227,7 @@ try {
     const skipAll = await evaluate(`(() => {
       const d = document.querySelector('dialog[open]');
       if (!d) return false;
-      const btn = [...d.querySelectorAll('button')].find((b) => (b.textContent || '').trim() === '全部跳过');
+      const btn = [...d.querySelectorAll('button')].find((b) => /^(全部跳过|Skip all)$/i.test((b.textContent || '').trim()));
       if (!btn) return false;
       btn.click();
       return true;
@@ -1213,7 +1238,7 @@ try {
       evaluate(`(() => {
         const d = document.querySelector('dialog[open]');
         if (!d) return false;
-        const btn = [...d.querySelectorAll('button')].find((b) => (b.textContent || '').trim() === '继续上传');
+        const btn = [...d.querySelectorAll('button')].find((b) => /^(继续上传|Upload)$/i.test((b.textContent || '').trim()));
         return btn ? btn.disabled : false;
       })()`)
     );
@@ -1222,7 +1247,7 @@ try {
     const conflictCancel = await evaluate(`(() => {
       const d = document.querySelector('dialog[open]');
       if (!d) return false;
-      const btn = [...d.querySelectorAll('button')].find((b) => (b.textContent || '').trim() === '取消');
+      const btn = [...d.querySelectorAll('button')].find((b) => /^(取消|Cancel)$/i.test((b.textContent || '').trim()));
       if (!btn) return false;
       btn.click();
       return true;
@@ -1232,7 +1257,7 @@ try {
     const planBack = await waitFor('取消冲突后回到清单', () =>
       evaluate(`(() => {
         const d = document.querySelector('dialog[open]');
-        return !!d && (d.textContent || '').includes('准备上传');
+        return !!d && /准备上传|Ready to upload/i.test(d.textContent || '');
       })()`)
     );
     check('取消冲突后回到上传清单', planBack === true);
@@ -1240,7 +1265,7 @@ try {
     // 关掉清单，后面的下载页断言不受弹窗遮挡
     await evaluate(`(() => {
       const d = document.querySelector('dialog[open]');
-      const btn = d && [...d.querySelectorAll('button')].find((b) => (b.textContent || '').trim() === '取消');
+      const btn = d && [...d.querySelectorAll('button')].find((b) => /^(取消|Cancel)$/i.test((b.textContent || '').trim()));
       if (btn) btn.click();
       return true;
     })()`);

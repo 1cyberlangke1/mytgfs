@@ -19,14 +19,35 @@ class ApiError extends Error {
   }
 }
 
-/** asMessage 兼容两种错误体：{error:{message}} 与 {error:"..."}。 */
+export interface ApiPathFailure {
+  path: string;
+  error: string;
+}
+
+function formatFailedList(failed: unknown): string {
+  if (!Array.isArray(failed) || failed.length === 0) return '';
+  const parts: string[] = [];
+  for (const item of failed) {
+    if (!item || typeof item !== 'object') continue;
+    const path = 'path' in item && typeof item.path === 'string' ? item.path : '';
+    const err = 'error' in item && typeof item.error === 'string' ? item.error : '';
+    if (path && err) parts.push(`${path}: ${err}`);
+    else if (err) parts.push(err);
+    else if (path) parts.push(path);
+  }
+  return parts.join('; ');
+}
+
+/** asMessage 兼容 {error:{message}}、{error:"..."} 与批量操作 {failed:[{path,error}]}。 */
 function asMessage(payload: unknown): string {
   if (!payload || typeof payload !== 'object') return '';
-  const err = (payload as { error?: unknown }).error;
-  if (!err) return '';
-  if (typeof err === 'string') return err;
-  if (typeof err === 'object' && err && 'message' in err) return String((err as { message: unknown }).message);
-  return '';
+  const obj = payload as { error?: unknown; failed?: unknown };
+  const err = obj.error;
+  if (err) {
+    if (typeof err === 'string') return err;
+    if (typeof err === 'object' && 'message' in err) return String((err as { message: unknown }).message);
+  }
+  return formatFailedList(obj.failed);
 }
 
 interface BridgeReply {
@@ -155,6 +176,9 @@ export interface ApiState {
 interface ApiSettingDef {
   key: string;
   kind: 'string' | 'int' | 'bool';
+  min?: number;
+  max?: number;
+  options?: string[];
 }
 export interface ApiProgress {
   state_code?: string;
@@ -246,9 +270,9 @@ export async function listFiles(volume: string, all = false, dir = '/'): Promise
 export const mkdir = (volume: string, dir: string, name: string) =>
   request<{ path: string }>('/api/files/mkdir', json('POST', { vol: volume, dir, name }));
 export const moveItems = (volume: string, paths: string[], to: string, dest?: string) =>
-  request<{ moved: number }>('/api/files/move', json('POST', { vol: volume, paths, to, dest }));
+  request<{ moved: number; failed?: ApiPathFailure[] }>('/api/files/move', json('POST', { vol: volume, paths, to, dest }));
 export const removeItems = (volume: string, paths: string[]) =>
-  request<{ removed: number }>('/api/files/remove', json('POST', { vol: volume, paths }));
+  request<{ removed: number; failed?: ApiPathFailure[] }>('/api/files/remove', json('POST', { vol: volume, paths }));
 export const fileURL = (volume: string, path: string, inline = false) => {
   const q = new URLSearchParams({ vol: volume, path });
   if (inline) q.set('inline', '1');
@@ -356,12 +380,32 @@ export const discardUpload = (id: string): Promise<void> =>
     .then(() => undefined)
     .catch(() => undefined);
 
+const THUMB_RETRY_BACKOFF_MS = [150, 300];
+
+function isTransientThumbError(err: unknown): boolean {
+  if (err instanceof ApiError) {
+    return err.status === 0 || err.status >= 500;
+  }
+  return true;
+}
+
 async function putUploadThumb(id: string, blob: Blob): Promise<void> {
-  await request(`/api/upload/thumb?id=${encodeURIComponent(id)}`, {
-    method: 'PUT',
-    headers: { 'Content-Type': 'image/jpeg' },
-    body: blob,
-  });
+  for (let attempt = 0; attempt <= THUMB_RETRY_BACKOFF_MS.length; attempt += 1) {
+    try {
+      await request(`/api/upload/thumb?id=${encodeURIComponent(id)}`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'image/jpeg' },
+        body: blob,
+      });
+      return;
+    } catch (err) {
+      const delay = THUMB_RETRY_BACKOFF_MS[attempt];
+      if (delay === undefined || !isTransientThumbError(err)) {
+        throw err;
+      }
+      await new Promise((resolve) => setTimeout(resolve, delay));
+    }
+  }
 }
 
 export async function uploadFile(
@@ -380,13 +424,16 @@ export async function uploadFile(
     : await request<{ id: string }>('/api/upload/init', json('POST', { vol: volume, dir, rel, name, size: file.size }));
   onSession?.(session.id);
   let extractedThumb: Blob | null = null;
-  // 抽帧与分片并行：抽帧慢不挡内容上传，提交前再等它一次，并复用同一份抽帧结果
+  // 抽帧与分片并行：抽帧慢不挡内容上传，提交前再等它一次，并复用同一份抽帧结果；
+  // 缩略图属于可选增强，重试后仍失败时静默吞掉，绝不中止或丢弃主文件上传。
   const thumbTask = resume?.id
     ? Promise.resolve()
-    : makeUploadThumb(file).then((blob) => {
-        extractedThumb = blob;
-        return blob ? putUploadThumb(session.id, blob) : undefined;
-      });
+    : makeUploadThumb(file)
+        .then((blob) => {
+          extractedThumb = blob;
+          return blob ? putUploadThumb(session.id, blob) : undefined;
+        })
+        .catch(() => undefined);
   let offset = resume?.offset ?? 0;
   try {
     while (offset < file.size) {
@@ -500,32 +547,11 @@ export interface MytgfsNativeBridge {
   pickCover?: (this: MytgfsNativeBridge, vol: string) => void;
 }
 
-const NATIVE_RESUME_GRACE_MS = 1500;
+// MainActivity.onActivityResult 与 WailsJSBridge 在成功、失败、取消及异常分支上均会显式回调
+// window._mytgfsFileImport / _mytgfsFolderImport / _mytgfsCoverPicked；
+// 不再使用 1.5s 恢复焦点兜底定时器，避免大文件 SAF 拷贝/抽帧/封面上传被提前当成取消并删掉回调。
 let activeImportPromise: Promise<{ uploaded: number; failed: number; failedNames: string[] }> | null = null;
 let activeCoverPromise: Promise<boolean> | null = null;
-
-function withNativeResumeFallback(onResumeFallback: () => void): () => void {
-  let timer: number | null = null;
-  const schedule = () => {
-    if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
-    if (timer !== null) window.clearTimeout(timer);
-    timer = window.setTimeout(() => {
-      timer = null;
-      onResumeFallback();
-    }, NATIVE_RESUME_GRACE_MS);
-  };
-  const onFocus = () => schedule();
-  const onVisibility = () => {
-    if (document.visibilityState === 'visible') schedule();
-  };
-  window.addEventListener('focus', onFocus);
-  document.addEventListener('visibilitychange', onVisibility);
-  return () => {
-    if (timer !== null) window.clearTimeout(timer);
-    window.removeEventListener('focus', onFocus);
-    document.removeEventListener('visibilitychange', onVisibility);
-  };
-}
 
 // nativeImport 走安卓原生选择器：壳用 SAF 打开 fd 交给服务端接管，字节不进 JS。
 function nativeImport(
@@ -547,9 +573,7 @@ function nativeImport(
       return;
     }
     let settled = false;
-    let detachResume = () => {};
     const cleanup = () => {
-      detachResume();
       delete w._mytgfsFileImport;
       delete w._mytgfsFolderImport;
     };
@@ -559,7 +583,6 @@ function nativeImport(
       cleanup();
       resolve({ uploaded, failed, failedNames: failedNames ?? [] });
     };
-    detachResume = withNativeResumeFallback(() => done(0, 0, []));
     try {
       if (zone === 'file') {
         w._mytgfsFileImport = (uploaded, failed, failedNames) => done(uploaded, failed, failedNames);
@@ -596,9 +619,7 @@ export function pickCoverNative(volume: string): Promise<boolean> {
       return;
     }
     let settled = false;
-    let detachResume = () => {};
     const cleanup = () => {
-      detachResume();
       delete w._mytgfsCoverPicked;
     };
     const done = (ok: boolean) => {
@@ -607,7 +628,6 @@ export function pickCoverNative(volume: string): Promise<boolean> {
       cleanup();
       resolve(ok);
     };
-    detachResume = withNativeResumeFallback(() => done(false));
     try {
       w._mytgfsCoverPicked = (ok) => done(ok);
       native.pickCover(volume);

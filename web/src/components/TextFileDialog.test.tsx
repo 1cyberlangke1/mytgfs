@@ -55,9 +55,9 @@ describe('TextFileDialog', () => {
     const user = userEvent.setup();
     const onSave = vi.fn();
     render(<TextFileDialog t={t} onSave={onSave} onClose={vi.fn()} />);
-    await user.type(screen.getByRole('textbox', { name: t.files.textDialogBodyLabel }), 'hello 喵');
+    await user.type(screen.getByRole('textbox', { name: t.files.textDialogBodyLabel }), 'hello 世界');
     await user.click(screen.getByRole('button', { name: t.files.textDialogSave }));
-    expect(onSave).toHaveBeenCalledWith('untitled.txt', 'hello 喵');
+    expect(onSave).toHaveBeenCalledWith('untitled.txt', 'hello 世界');
   });
 
   it('预填正文来自剪贴板', () => {

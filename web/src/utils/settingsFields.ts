@@ -83,7 +83,9 @@ export function sectionTitle(t: Translations, section: string): string {
 //
 // 输入：字段定义、用户输入、文案
 // 输出：可读错误；合法返回空串
-// 预期：int 先要求整数再查区间；枚举必须命中 options；字符串上限 64
+const MAX_STRING_LENGTH = 4096;
+
+// 预期：int 先要求整数再查区间；枚举必须命中 options；字符串上限 4096（支持长路径与代理地址）
 export function validateOne(def: AppSettingDef, value: string, t: Translations): string {
   const label = labelOf(t, def.key);
   if (def.kind === 'int') {
@@ -106,8 +108,10 @@ export function validateOne(def: AppSettingDef, value: string, t: Translations):
           .replace('{field}', label)
           .replace('{options}', def.options.join(' / '));
   }
-  if (value.length > 64) {
-    return t.settings.invalidTooLong.replace('{field}', label);
+  if (value.length > MAX_STRING_LENGTH) {
+    return t.settings.invalidTooLong
+      .replace('{field}', label)
+      .replace('{max}', String(MAX_STRING_LENGTH));
   }
   return '';
 }

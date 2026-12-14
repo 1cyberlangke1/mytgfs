@@ -1,9 +1,10 @@
 // @vitest-environment jsdom
 //
-// SettingsView 的组件测试：默认值、按卡保存、超范围拒绝、快捷键录制与冲突、缩略图补全开关与响应式保护类。
+// SettingsView 的组件测试：默认值、按卡保存、超范围拒绝、快捷键录制与冲突、缩略图补全开关、
+// Switch 无障碍标签、通知开关独立并发锁与权限重请、长路径校验与响应式保护类。
 //
 // 输入：假的 schema/values 与 vi.fn() 回调
-// 输出：断言渲染值、提交的 payload（只含改动键）、错误提示与快捷键映射
+// 输出：断言渲染值、提交的 payload（只含改动键）、错误提示、无障碍名称与快捷键映射
 // 预期：不碰网络；不合法的值不提交；冲突键位拒绝且不覆盖旧动作；缩略图补全默认开启
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
@@ -16,9 +17,15 @@ import type { AppSettingDef, AppSettings } from '../types';
 
 const t = DICTIONARY.zh as Translations;
 
-afterEach(cleanup);
+afterEach(() => {
+  cleanup();
+  vi.unstubAllGlobals();
+  vi.restoreAllMocks();
+});
 
 const schema: AppSettingDef[] = [
+  { key: 'telegram.proxy', kind: 'string' },
+  { key: 'mount.auto_sync', kind: 'bool' },
   { key: 'mount.sync_seconds', kind: 'int', min: 0, max: 86400 },
   { key: 'mount.download_parallel', kind: 'int', min: 1, max: 16 },
   { key: 'downloads.dir', kind: 'string' },
@@ -31,6 +38,8 @@ const schema: AppSettingDef[] = [
 const settings: AppSettings = {
   schema,
   values: {
+    'telegram.proxy': '',
+    'mount.auto_sync': 'true',
     'mount.sync_seconds': '15',
     'mount.download_parallel': '4',
     'downloads.dir': 'data/downloads',
@@ -62,7 +71,7 @@ const renderView = (overrides: Partial<Parameters<typeof SettingsView>[0]> = {})
   return handlers;
 };
 
-// saveButtons 按卡片顺序返回保存按钮（SECTION_ORDER=mount/downloads/log）
+// saveButtons 按卡片顺序返回保存按钮（SECTION_ORDER=telegram/mount/downloads/log）
 const saveButtons = () => screen.getAllByRole('button', { name: t.settings.saveCard });
 
 describe('SettingsView', () => {
@@ -87,17 +96,18 @@ describe('SettingsView', () => {
       target: { value: '17' },
     });
 
-    // 只有 mount 那张卡变可保存
-    expect(saveButtons()[0]!.hasAttribute('disabled')).toBe(false);
-    expect(saveButtons()[1]!.hasAttribute('disabled')).toBe(true);
+    // 只有 mount 那张卡（索引 1：telegram=0, mount=1, downloads=2, log=3）变可保存
+    expect(saveButtons()[0]!.hasAttribute('disabled')).toBe(true);
+    expect(saveButtons()[1]!.hasAttribute('disabled')).toBe(false);
     expect(saveButtons()[2]!.hasAttribute('disabled')).toBe(true);
+    expect(saveButtons()[3]!.hasAttribute('disabled')).toBe(true);
 
-    fireEvent.click(saveButtons()[0]!);
+    fireEvent.click(saveButtons()[1]!);
     await waitFor(() => expect(handlers.onSaveSettings).toHaveBeenCalledTimes(1));
     expect(handlers.onSaveSettings).toHaveBeenCalledWith({ 'mount.sync_seconds': '17' });
     expect(handlers.onNotifyError).not.toHaveBeenCalled();
 
-    await waitFor(() => expect(saveButtons()[0]!.hasAttribute('disabled')).toBe(true));
+    await waitFor(() => expect(saveButtons()[1]!.hasAttribute('disabled')).toBe(true));
   });
 
   it('超范围的值标红并拒绝提交', async () => {
@@ -106,7 +116,7 @@ describe('SettingsView', () => {
     fireEvent.change(document.getElementById('setting-mount.sync_seconds')!, {
       target: { value: '999999' },
     });
-    fireEvent.click(saveButtons()[0]!);
+    fireEvent.click(saveButtons()[1]!);
 
     await waitFor(() => expect(handlers.onNotifyError).toHaveBeenCalledTimes(1));
     expect(handlers.onSaveSettings).not.toHaveBeenCalled();
@@ -114,14 +124,58 @@ describe('SettingsView', () => {
     const input = document.getElementById('setting-mount.sync_seconds')!;
     expect(input.getAttribute('aria-invalid')).toBe('true');
     // 保存按钮被阻塞，避免反复点
-    expect(saveButtons()[0]!.hasAttribute('disabled')).toBe(true);
+    expect(saveButtons()[1]!.hasAttribute('disabled')).toBe(true);
+  });
+
+  it('SettingField 布尔开关与开机自启开关均暴露正确的 aria-label，且字段容器具备 min-w-0 与 break-words', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () => new Response(JSON.stringify({ enabled: false }), { status: 200 }))
+    );
+    renderView({ canAutostart: true });
+
+    // SettingField bool Switch 与 AutostartCard Switch 必须通过 ariaLabel 暴露可访问名称
+    const autoSyncSwitch = screen.getByRole('switch', { name: t.settingLabels['mount.auto_sync'] });
+    expect(autoSyncSwitch.getAttribute('aria-checked')).toBe('true');
+
+    const autostartSwitch = screen.getByRole('switch', { name: t.settings.autostartLabel });
+    expect(autostartSwitch).toBeTruthy();
+
+    // SettingField 外层具备 min-w-0，提示段落具备 break-words（320-360px 窄屏防溢出）
+    const dirInput = document.getElementById('setting-downloads.dir') as HTMLElement;
+    const fieldWrap = dirInput.parentElement as HTMLElement;
+    expect(fieldWrap.className).toContain('min-w-0');
+    const hintPara = fieldWrap.querySelector('p') as HTMLElement;
+    expect(hintPara.className).toContain('break-words');
+  });
+
+  it('允许超过 64 字符的合法长路径（downloads.dir）与代理地址（telegram.proxy）提交', async () => {
+    const handlers = renderView();
+    const longPath =
+      '/Users/example-developer/Documents/MyProjects/TelegramStorage/Archive/2026/Downloads/Subfolder';
+    expect(longPath.length).toBeGreaterThan(64);
+
+    fireEvent.change(document.getElementById('setting-downloads.dir')!, {
+      target: { value: longPath },
+    });
+    fireEvent.click(saveButtons()[2]!);
+
+    await waitFor(() => expect(handlers.onSaveSettings).toHaveBeenCalledWith({ 'downloads.dir': longPath }));
+    expect(handlers.onNotifyError).not.toHaveBeenCalled();
+
+    const longProxy =
+      'socks5://very-long-proxy-user:very-long-proxy-pass@proxy-gateway.internal.example.com:10808';
+    expect(longProxy.length).toBeGreaterThan(64);
+    fireEvent.change(document.getElementById('setting-telegram.proxy')!, {
+      target: { value: longProxy },
+    });
+    fireEvent.click(saveButtons()[0]!);
+
+    await waitFor(() => expect(handlers.onSaveSettings).toHaveBeenCalledWith({ 'telegram.proxy': longProxy }));
+    expect(handlers.onNotifyError).not.toHaveBeenCalled();
   });
 
   // pressKey 先等录制态真正渲染出来，再灌按键。
-  //
-  // 输入：录制所在的按钮；要按下的键
-  // 输出：无
-  // 预期：只在 UI 已进入「请按键…」后派发，避免在 effect 挂监听之前丢按键
   const pressKey = async (chip: HTMLElement, key: string) => {
     await waitFor(() => expect(chip.textContent).toBe(t.settings.shortcutListening));
     window.dispatchEvent(new KeyboardEvent('keydown', { key, cancelable: true }));
@@ -195,31 +249,55 @@ describe('SettingsView', () => {
     expect(completeSwitch.getAttribute('aria-checked')).toBe('false');
   });
 
-  it('Android 端显示两个通知开关且默认关闭，首次开启时请求系统通知权限一次并提交设置', async () => {
+  it('Android 端开启/重新开启通知开关时允许再次请求系统通知权限，且双开关并发切换互不覆盖忙碌态', async () => {
     const requestNotificationPermission = vi.fn();
-    const w = window as unknown as { mytgfsAndroid?: { requestNotificationPermission?: () => void } };
-    w.mytgfsAndroid = { requestNotificationPermission };
+    const w = window as unknown as { mytgfsNative?: { requestNotificationPermission?: () => void } };
+    w.mytgfsNative = { requestNotificationPermission };
     try {
-      const handlers = renderView({ canNotifyAndroidProgress: true });
+      let resolveFirst!: () => void;
+      let resolveSecond!: () => void;
+      const firstPending = new Promise<void>((r) => {
+        resolveFirst = r;
+      });
+      const secondPending = new Promise<void>((r) => {
+        resolveSecond = r;
+      });
+      const onSaveSettings = vi
+        .fn()
+        .mockReturnValueOnce(firstPending)
+        .mockReturnValueOnce(secondPending)
+        .mockResolvedValue(undefined);
+
+      renderView({ canNotifyAndroidProgress: true, onSaveSettings });
 
       const completeSwitch = screen.getByRole('switch', { name: t.settings.notifyTransferCompleteLabel });
       const progressSwitch = screen.getByRole('switch', { name: t.settings.notifyAndroidProgressLabel });
-      expect(completeSwitch.getAttribute('aria-checked')).toBe('false');
-      expect(progressSwitch.getAttribute('aria-checked')).toBe('false');
 
+      // 快速连续点击两个开关：各自独立进入 disabled，不互相覆盖
       fireEvent.click(completeSwitch);
-      await waitFor(() => expect(handlers.onSaveSettings).toHaveBeenCalledWith({ notify_transfer_complete: true }));
-      expect(requestNotificationPermission).toHaveBeenCalledTimes(1);
+      fireEvent.click(progressSwitch);
+      expect(completeSwitch.hasAttribute('disabled')).toBe(true);
+      expect(progressSwitch.hasAttribute('disabled')).toBe(true);
+      expect(requestNotificationPermission).toHaveBeenCalledTimes(2);
+
+      // 第一个完成时，只释放第一个的 disabled，第二个仍保持 disabled
+      resolveFirst();
+      await waitFor(() => expect(completeSwitch.hasAttribute('disabled')).toBe(false));
+      expect(progressSwitch.hasAttribute('disabled')).toBe(true);
+
+      resolveSecond();
+      await waitFor(() => expect(progressSwitch.hasAttribute('disabled')).toBe(false));
+
+      // 关闭不请求权限；重新开启时允许再次请求系统通知权限
+      fireEvent.click(progressSwitch);
+      await waitFor(() => expect(onSaveSettings).toHaveBeenCalledWith({ notify_android_progress: false }));
+      expect(requestNotificationPermission).toHaveBeenCalledTimes(2);
 
       fireEvent.click(progressSwitch);
-      await waitFor(() => expect(handlers.onSaveSettings).toHaveBeenCalledWith({ notify_android_progress: true }));
-      expect(requestNotificationPermission).toHaveBeenCalledTimes(1);
-
-      fireEvent.click(progressSwitch);
-      await waitFor(() => expect(handlers.onSaveSettings).toHaveBeenCalledWith({ notify_android_progress: false }));
-      expect(requestNotificationPermission).toHaveBeenCalledTimes(1);
+      await waitFor(() => expect(onSaveSettings).toHaveBeenCalledWith({ notify_android_progress: true }));
+      expect(requestNotificationPermission).toHaveBeenCalledTimes(3);
     } finally {
-      delete w.mytgfsAndroid;
+      delete w.mytgfsNative;
     }
   });
 
