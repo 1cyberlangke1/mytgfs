@@ -70,8 +70,27 @@ type FileSystem struct {
 	// copySource 解析跨卷复制的源卷；未接入时跨卷复制任务直接失败
 	copySource CopySource
 	// cache 是跨句柄共享的读块缓存：每个 /api/file 窗口都会新开句柄，
-	// 若块缓存只挂在句柄上，同一段数据会被反复从 Telegram 重下
+	// 若块缓存只挂在句柄上，同一段数据会被反复从 Telegram 重下；
+	// 默认全进程共享一份，单测可直接替换为独立缓存
 	cache *blockCache
+	// cacheScope 是本实例在共享缓存中的作用域号，构造时原子递增唯一分配，
+	// 不同卷相同消息号靠它隔离；Close 时按它整卷归还块内存
+	cacheScope uint64
+}
+
+// fileSystemScopeSeq 为每个 FileSystem 实例分配唯一缓存作用域号。
+var fileSystemScopeSeq atomic.Uint64
+
+// readCache 返回本实例使用的读块缓存。
+//
+// 输入：无
+// 输出：*blockCache
+// 预期：显式注入过的缓存优先，否则用全进程共享份（结构体字面量构造时兜底）
+func (d *FileSystem) readCache() *blockCache {
+	if d.cache != nil {
+		return d.cache
+	}
+	return sharedBlockCache()
 }
 
 // notify 推送一次「卷内容变了」。
@@ -106,7 +125,7 @@ func (d *FileSystem) notifyProgress() {
 // 输出：*FileSystem
 // 预期：所有路径都相对于卷根 "/"；events 为 nil 表示当前进程没有面板可通知
 func New(ctx context.Context, idx *index.Index, store Store, chunk int64, events push.Events) *FileSystem {
-	d := &FileSystem{ctx: ctx, idx: idx, store: store, events: events, cache: newBlockCache(blockCacheBytes)}
+	d := &FileSystem{ctx: ctx, idx: idx, store: store, events: events, cache: sharedBlockCache(), cacheScope: fileSystemScopeSeq.Add(1)}
 	d.SetChunk(chunk)
 	return d
 }

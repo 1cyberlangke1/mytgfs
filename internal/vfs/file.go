@@ -303,7 +303,7 @@ func (f *file) Read(p []byte) (int, error) {
 			if telegramstore.IsMessageGone(err) {
 				slog.Debug(i18n.T("log.remote_gone"), "path", f.name, "msg", f.node.ID)
 				_ = f.d.idx.DeleteNode(f.d.ctx, f.node.ID)
-				f.d.cache.Drop(f.node.ID)
+				f.d.readCache().DropNode(f.d.cacheScope, f.node.ID)
 				return 0, os.ErrNotExist
 			}
 			return 0, err
@@ -339,15 +339,15 @@ func (f *file) blockAt(off int64) ([]byte, int64, error) {
 	if want <= 0 {
 		return nil, base, io.EOF
 	}
-	key := blockKey{id: f.node.ID, index: blockIdx, length: int(want)}
-	if data, ok := f.d.cache.Get(key); ok && off < base+int64(len(data)) {
+	key := blockKey{scope: f.d.cacheScope, id: f.node.ID, index: blockIdx, length: int(want)}
+	if data, ok := f.d.readCache().Get(key); ok && off < base+int64(len(data)) {
 		return data, base, nil
 	}
 	data, err := f.readRange(base, int(want))
 	if err != nil {
 		return nil, 0, err
 	}
-	f.d.cache.Put(key, data)
+	f.d.readCache().Put(key, data)
 	return data, base, nil
 }
 

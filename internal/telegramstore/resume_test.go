@@ -8,27 +8,41 @@ import (
 	"errors"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/gotd/td/tgerr"
 )
 
 // memResume 是内存断点存储，行为与磁盘实现一致。
 type memResume struct {
-	data map[string]*UploadResume
+	mu    sync.Mutex
+	data  map[string]*UploadResume
+	delay time.Duration
 }
 
 func newMemResume() *memResume { return &memResume{data: map[string]*UploadResume{}} }
 
-func (m *memResume) Load(key string) (*UploadResume, error) { return m.data[key], nil }
+func (m *memResume) Load(key string) (*UploadResume, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.data[key], nil
+}
 
 func (m *memResume) Save(key string, r *UploadResume) error {
+	if m.delay > 0 {
+		time.Sleep(m.delay)
+	}
 	cp := *r
 	cp.Done = append([]int(nil), r.Done...)
+	m.mu.Lock()
+	defer m.mu.Unlock()
 	m.data[key] = &cp
 	return nil
 }
 
 func (m *memResume) Clear(key string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
 	delete(m.data, key)
 	return nil
 }
@@ -266,5 +280,114 @@ func TestNoteErrDropsChannelCache(t *testing.T) {
 	s.noteErr(tgerr.New(400, "CHANNEL_INVALID"))
 	if s.channel != nil {
 		t.Fatal("频道失效后缓存应被清空")
+	}
+}
+
+// recordingResume 记录每次落盘的已完成数，用于验证断点单调不倒退。
+type recordingResume struct {
+	mu    sync.Mutex
+	lens  []int
+	delay time.Duration
+}
+
+func (r *recordingResume) Load(string) (*UploadResume, error) { return nil, nil }
+func (r *recordingResume) Clear(string) error                 { return nil }
+func (r *recordingResume) Save(_ string, res *UploadResume) error {
+	if r.delay > 0 {
+		time.Sleep(r.delay)
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.lens = append(r.lens, len(res.Done))
+	return nil
+}
+
+// TestSaveResumeConcurrentMonotonic 验证并发落盘时旧快照不会覆盖新进度。
+//
+// 输入：20 个不同大小的位图快照并发调用 saveResume（落盘故意慢）
+// 输出：实际落盘的已完成数单调不减，最终等于最大值
+// 预期：saveMu 串行落盘 + 单调账本拦截乱序旧快照，断点文件不倒退
+func TestSaveResumeConcurrentMonotonic(t *testing.T) {
+	rec := &recordingResume{delay: 2 * time.Millisecond}
+	s := New(newFakeAPI(), 42)
+	s.SetResumeStore(rec)
+	resume := &UploadResume{FileID: 7, PartSize: 512 << 10, TotalParts: 20}
+
+	const n = 20
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	for size := range n {
+		wg.Add(1)
+		go func(size int) {
+			defer wg.Done()
+			<-start
+			done := make(map[int]bool, size+1)
+			for i := range size + 1 {
+				done[i] = true
+			}
+			s.saveResume("k", resume, done)
+		}(n - 1 - size)
+	}
+	close(start)
+	wg.Wait()
+
+	rec.mu.Lock()
+	defer rec.mu.Unlock()
+	if len(rec.lens) == 0 {
+		t.Fatal("应至少落盘一次")
+	}
+	for i := 1; i < len(rec.lens); i++ {
+		if rec.lens[i] < rec.lens[i-1] {
+			t.Fatalf("落盘进度倒退: %v", rec.lens)
+		}
+	}
+	if got := rec.lens[len(rec.lens)-1]; got != n {
+		t.Fatalf("最终落盘已完成数 = %d, want %d（序列 %v）", got, n, rec.lens)
+	}
+}
+
+// TestUploadResumableConcurrentSaveOutsideLock 验证锁外写盘下并发上传仍完整且无数据竞态。
+//
+// 输入：落盘间隔压到 0、每片落盘故意睡 2ms、8 片 4 协程并发上传
+// 输出：每片恰发一次、sendMedia 一次、断点清掉
+// 预期：位图快照在锁内克隆、写盘在锁外，-race 下不与 done 修改竞态且不丢片
+func TestUploadResumableConcurrentSaveOutsideLock(t *testing.T) {
+	old := resumeSaveInterval
+	resumeSaveInterval = 0
+	defer func() { resumeSaveInterval = old }()
+
+	const size = 8 << 19
+	api := newFakeAPI()
+	api.uploadSize = size
+	s := New(api, 42)
+	s.SetInterval(0)
+	s.SetUploadParallel(4)
+	rs := newMemResume()
+	rs.delay = 2 * time.Millisecond
+	s.SetResumeStore(rs)
+
+	data := bytes.Repeat([]byte("e"), size)
+	if _, err := s.UploadResumable(context.Background(), bytes.NewReader(data), size, "k", "f.bin", "application/octet-stream", "p"); err != nil {
+		t.Fatalf("上传失败: %v", err)
+	}
+	total := partsOf(size, uploadPartSizeFor(size))
+	if len(api.savedParts) != total {
+		t.Fatalf("应发 %d 片，实际 %v", total, api.savedParts)
+	}
+	seen := map[int]bool{}
+	for _, idx := range api.savedParts {
+		if seen[idx] {
+			t.Fatalf("分片 %d 重复发送", idx)
+		}
+		seen[idx] = true
+	}
+	if len(api.sendMedia) != 1 {
+		t.Fatalf("sendMedia 调用次数 = %d", len(api.sendMedia))
+	}
+	rs.mu.Lock()
+	stored, ok := rs.data["k"]
+	rs.mu.Unlock()
+	if ok && stored != nil {
+		t.Fatal("成功后断点应被清除")
 	}
 }

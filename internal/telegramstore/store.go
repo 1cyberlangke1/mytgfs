@@ -124,6 +124,10 @@ type Store struct {
 
 	// resumeStore 保存上传断点，nil 表示不做断点续传
 	resumeStore ResumeStore
+	// saveMu 串行断点落盘并保护 saveSizes，落盘慢时只阻塞落盘协程不阻塞进度锁
+	saveMu sync.Mutex
+	// saveSizes 记录每个断点已落盘的最大已完成分片数，防止旧快照乱序覆盖新进度
+	saveSizes map[resumeSaveKey]int
 	// uploadWorkers 是上传并发分片数；运行期可改，用原子量避免与在飞上传竞态
 	uploadWorkers atomic.Int64
 }

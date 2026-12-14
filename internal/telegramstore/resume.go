@@ -43,10 +43,17 @@ const (
 	uploadBigLimit = 10 * 1024 * 1024
 	// defaultUploadWorkers 是没配置 upload_parallel 时的并发分片数。
 	defaultUploadWorkers = 4
-	// resumeSaveInterval 是断点落盘间隔：按时间而不是片数，
-	// 网络快时少写盘、慢时不丢太多进度。
-	resumeSaveInterval = 2 * time.Second
 )
+
+// resumeSaveInterval 是断点落盘间隔：按时间而不是片数，
+// 网络快时少写盘、慢时不丢太多进度。用 var 便于同包测试注入短间隔。
+var resumeSaveInterval = 2 * time.Second
+
+// resumeSaveKey 唯一定位一笔正在落盘的断点（断点键 + 临时文件号）。
+type resumeSaveKey struct {
+	key    string
+	fileID int64
+}
 
 // UploadResume 是一次未完成上传的断点。
 type UploadResume struct {
@@ -299,24 +306,48 @@ func (s *Store) loadResume(key string, partSize, total int) (*UploadResume, map[
 
 // saveResume 落一次断点。
 //
-// 输入：key、断点、位图
+// 输入：key、断点、位图快照（调用方须保证快照不再被修改）
 // 输出：无
-// 预期：位图转成升序切片写盘；失败只打印，不打断上传
+// 预期：saveMu 串行落盘并按已完成数单调拦截旧快照，位图转成升序切片写盘；
+// 失败只打印，不打断上传，也不占用已落盘的最大进度
 func (s *Store) saveResume(key string, r *UploadResume, done map[int]bool) {
-	if s.resumeStore == nil || key == "" {
+	if s.resumeStore == nil || key == "" || r == nil {
+		return
+	}
+	s.saveMu.Lock()
+	defer s.saveMu.Unlock()
+	if s.saveSizes == nil {
+		s.saveSizes = map[resumeSaveKey]int{}
+	}
+	id := resumeSaveKey{key: key, fileID: r.FileID}
+	if len(done) < s.saveSizes[id] {
+		// 旧快照晚到：已落盘进度更大，直接丢弃，避免断点倒退
 		return
 	}
 	r.Done = slices.Sorted(maps.Keys(done))
 	if err := s.resumeStore.Save(key, r); err != nil {
 		slog.Debug(i18n.T("log.resume_save"), "err", err)
+		return
 	}
+	s.saveSizes[id] = len(done)
 }
 
 // clearResume 删除断点。
+//
+// 输入：key 断点键
+// 输出：无
+// 预期：先清单调账本再删文件；与在飞落盘共用 saveMu，删除不会被旧快照复活
 func (s *Store) clearResume(key string) {
 	if s.resumeStore == nil || key == "" {
 		return
 	}
+	s.saveMu.Lock()
+	for id := range s.saveSizes {
+		if id.key == key {
+			delete(s.saveSizes, id)
+		}
+	}
+	s.saveMu.Unlock()
 	if err := s.resumeStore.Clear(key); err != nil {
 		slog.Debug(i18n.T("log.resume_delete"), "err", err)
 	}
@@ -388,13 +419,17 @@ func (s *Store) sendParts(ctx context.Context, r io.ReaderAt, size int64, resume
 				mu.Lock()
 				done[idx] = true
 				doneBytes.Add(int64(n))
-				// 按时间落盘：快网络少写盘，慢网络也不会丢太多进度
-				due := time.Since(lastSave) >= resumeSaveInterval
-				if due {
-					lastSave = time.Now()
-					s.saveResume(key, resume, done)
+				// 按时间落盘：快网络少写盘，慢网络也不会丢太多进度；
+				// 只在锁内拍位图快照，写盘放到锁外，慢盘不阻塞其他 worker 推进
+				var snap map[int]bool
+				if now := time.Now(); now.Sub(lastSave) >= resumeSaveInterval {
+					lastSave = now
+					snap = maps.Clone(done)
 				}
 				mu.Unlock()
+				if snap != nil {
+					s.saveResume(key, resume, snap)
+				}
 				// 回调放在锁外：上层会写内存映射并推事件，不能占着队列的锁
 				report()
 			}
@@ -415,8 +450,9 @@ func (s *Store) sendParts(ctx context.Context, r io.ReaderAt, size int64, resume
 			wg.Wait()
 			mu.Lock()
 			err := firstErr
-			s.saveResume(key, resume, done)
+			snap := maps.Clone(done)
 			mu.Unlock()
+			s.saveResume(key, resume, snap)
 			if err == nil {
 				err = ctx.Err()
 			}
@@ -427,13 +463,11 @@ func (s *Store) sendParts(ctx context.Context, r io.ReaderAt, size int64, resume
 	wg.Wait()
 
 	mu.Lock()
-	defer mu.Unlock()
-	if firstErr != nil {
-		s.saveResume(key, resume, done)
-		return firstErr
-	}
-	s.saveResume(key, resume, done)
-	return nil
+	err := firstErr
+	snap := maps.Clone(done)
+	mu.Unlock()
+	s.saveResume(key, resume, snap)
+	return err
 }
 
 // partLen 返回第 idx 片的字节数（最后一片可能不满）。

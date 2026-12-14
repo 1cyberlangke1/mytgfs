@@ -93,15 +93,17 @@ func (d *FileSystem) AttachQueue(ctx context.Context) (*queue.Queue, error) {
 	return q, nil
 }
 
-// Close 停止队列工作协程。
+// Close 停止队列工作协程，并归还本卷在共享读块缓存中的块内存。
 //
 // 输入：无
 // 输出：无
-// 预期：必须在关闭索引之前调用，否则在跑任务会踩到已关闭的连接
+// 预期：必须在关闭索引之前调用，否则在跑任务会踩到已关闭的连接；
+// 共享缓存按 cacheScope 整卷丢弃，其他卷的块不受影响，可重复调用
 func (d *FileSystem) Close() {
 	if d.q != nil {
 		d.q.Close()
 	}
+	d.readCache().DropScope(d.cacheScope)
 }
 
 // handleJob 按 Kind 分发任务。
