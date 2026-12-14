@@ -30,8 +30,9 @@ type HistoryAPI interface {
 
 // TelegramHistory 用 user 会话拉取频道全部节点消息。
 type TelegramHistory struct {
-	API       HistoryAPI
-	ChannelID int64
+	API        HistoryAPI
+	ChannelID  int64
+	AccessHash int64 // 可选：上层已解析时直接复用，避免重复调 channels.getChannels
 }
 
 // AllNodes 从最新一条翻到最早一条，解析出全部节点。
@@ -83,8 +84,11 @@ func (h *TelegramHistory) AllNodes(ctx context.Context) ([]telegramstore.NodeInf
 	return nil, fmt.Errorf(i18n.T("err.history_too_long"), maxHistoryPages)
 }
 
-// channel 解析频道，拿到 user 视角的 access_hash。
+// channel 解析频道，拿到 user 视角的 access_hash；已传入 AccessHash 时直接复用。
 func (h *TelegramHistory) channel(ctx context.Context) (*tg.Channel, error) {
+	if h.AccessHash != 0 {
+		return &tg.Channel{ID: h.ChannelID, AccessHash: h.AccessHash}, nil
+	}
 	res, err := h.API.ChannelsGetChannels(ctx, []tg.InputChannelClass{
 		&tg.InputChannel{ChannelID: h.ChannelID, AccessHash: 0},
 	})

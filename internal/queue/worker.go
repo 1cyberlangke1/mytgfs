@@ -2,6 +2,7 @@ package queue
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -44,7 +45,9 @@ func (q *Queue) loop(ctx context.Context, wake chan struct{}) {
 // claim 领取一条任务。
 //
 // 预期：同卷元数据操作互斥；同卷上传最多 uploadLane 个并行；
-// 扫描排队任务时不设硬性条数截断，避免单卷堆积造成跨卷队头阻塞。
+// 扫描排队任务时不设硬性条数截断，避免单卷堆积造成跨卷队头阻塞；
+// 先读轻量列 (id, volume, kind) 筛出可调度任务后再按主键回表读 payload，
+// 避免满载卷积压时拷贝大量无用 payload。
 func (q *Queue) claim(ctx context.Context) (Job, bool, error) {
 	q.mu.Lock()
 	defer q.mu.Unlock()
@@ -75,29 +78,31 @@ func (q *Queue) claim(ctx context.Context) (Job, bool, error) {
 	rows.Close()
 
 	cands, err := q.db.QueryContext(ctx,
-		`SELECT id, volume, kind, name, payload, attempt FROM jobs WHERE state = ? ORDER BY id`,
+		`SELECT id, volume, kind FROM jobs WHERE state = ? ORDER BY id`,
 		stateQueued)
 	if err != nil {
 		return Job{}, false, err
 	}
-	var job Job
+	var candID int64
+	var candVol, candKind string
 	found := false
 	for cands.Next() {
-		var c Job
-		if err := cands.Scan(&c.ID, &c.Volume, &c.Kind, &c.Name, &c.Payload, &c.Attempt); err != nil {
+		var id int64
+		var vol, kind string
+		if err := cands.Scan(&id, &vol, &kind); err != nil {
 			cands.Close()
 			return Job{}, false, err
 		}
-		busy := running[c.Volume]
-		if c.Kind == KindUpload {
+		busy := running[vol]
+		if kind == KindUpload {
 			// 同卷有非上传任务在跑时不插队；上传数量没到上限就让位
-			if busy > uploading[c.Volume] || uploading[c.Volume] >= uploadLane {
+			if busy > uploading[vol] || uploading[vol] >= uploadLane {
 				continue
 			}
 		} else if busy > 0 {
 			continue
 		}
-		job, found = c, true
+		candID, candVol, candKind, found = id, vol, kind, true
 		break
 	}
 	if err := cands.Err(); err != nil {
@@ -108,6 +113,17 @@ func (q *Queue) claim(ctx context.Context) (Job, bool, error) {
 	if !found {
 		return Job{}, false, nil
 	}
+
+	job := Job{ID: candID, Volume: candVol, Kind: candKind}
+	if err := q.db.QueryRowContext(ctx,
+		`SELECT name, payload, attempt FROM jobs WHERE id = ? AND state = ?`,
+		job.ID, stateQueued).Scan(&job.Name, &job.Payload, &job.Attempt); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return Job{}, false, nil
+		}
+		return Job{}, false, err
+	}
+
 	res, err := q.db.ExecContext(ctx,
 		`UPDATE jobs SET state = ?, attempt = attempt + 1, updated_at = ? WHERE id = ? AND state = ?`,
 		stateRunning, nowUnix(), job.ID, stateQueued)
@@ -209,18 +225,37 @@ func (q *Queue) finishCancelled(id int64) {
 }
 
 // finishState 写入终态、裁剪历史、推送状态并唤醒等待者。
+//
+// 终态更新与历史裁剪合并在同一个事务内，按边界 ID 范围删除替代全量 NOT IN。
 func (q *Queue) finishState(id int64, state, msg string) {
-	if _, uerr := q.db.Exec(
+	tx, err := q.db.Begin()
+	if err != nil {
+		slog.Warn(i18n.T("log.queue_finish_failed", err), "err", err)
+		return
+	}
+	if _, uerr := tx.Exec(
 		`UPDATE jobs SET state = ?, err = ?, updated_at = ? WHERE id = ?`,
 		state, msg, nowUnix(), id); uerr != nil {
+		_ = tx.Rollback()
 		slog.Warn(i18n.T("log.queue_finish_failed", uerr), "err", uerr)
 		return
 	}
+	// 取第 keepFinished+1 条最新终态记录的 id 作为边界，按范围删除旧记录；
+	// 不足 keepFinished 条时返回 ErrNoRows，跳过 DELETE。
+	var cutoff int64
+	if serr := tx.QueryRow(
+		`SELECT id FROM jobs WHERE state IN (?, ?, ?) ORDER BY id DESC LIMIT 1 OFFSET ?`,
+		stateDone, stateFailed, stateCancelled, keepFinished).Scan(&cutoff); serr == nil {
+		_, _ = tx.Exec(
+			`DELETE FROM jobs WHERE state IN (?, ?, ?) AND id <= ?`,
+			stateDone, stateFailed, stateCancelled, cutoff)
+	}
+	if cerr := tx.Commit(); cerr != nil {
+		_ = tx.Rollback()
+		slog.Warn(i18n.T("log.queue_finish_failed", cerr), "err", cerr)
+		return
+	}
 	q.disarmCancel(id)
-	_, _ = q.db.Exec(`
-DELETE FROM jobs WHERE state IN (?, ?, ?) AND id NOT IN (
-	SELECT id FROM jobs WHERE state IN (?, ?, ?) ORDER BY id DESC LIMIT ?
-)`, stateDone, stateFailed, stateCancelled, stateDone, stateFailed, stateCancelled, keepFinished)
 	q.changed()
 	q.progMu.Lock()
 	delete(q.progress, id)

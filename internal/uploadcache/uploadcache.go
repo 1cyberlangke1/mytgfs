@@ -6,6 +6,7 @@ package uploadcache
 // 写入走临时文件 + rename，进程被杀时不会留下半个 JSON。
 
 import (
+	"bytes"
 	"cmp"
 	"encoding/json"
 	"errors"
@@ -13,9 +14,10 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"time"
 
-	"github.com/natefinch/atomic"
+	natomic "github.com/natefinch/atomic"
 
 	"mytgfs/internal/i18n"
 	"mytgfs/internal/telegramstore"
@@ -23,7 +25,8 @@ import (
 
 // Store 是文件系统上的断点存储。
 type Store struct {
-	dir string
+	dir      string
+	dirReady atomic.Bool
 }
 
 // New 创建断点存储。
@@ -88,16 +91,33 @@ func (s *Store) Load(key string) (*telegramstore.UploadResume, error) {
 //
 // 输入：key 断点键；r 断点
 // 输出：error
-// 预期：先建目录再原子替换；key 中的路径分隔符会被替换掉
+// 预期：首次或目录丢失时按需建目录再原子替换；key 中的跨平台非法路径字符会被替换掉
 func (s *Store) Save(key string, r *telegramstore.UploadResume) error {
-	if err := os.MkdirAll(s.dir, 0o755); err != nil {
-		return err
-	}
 	b, err := json.Marshal(r)
 	if err != nil {
 		return err
 	}
-	return atomic.WriteFile(s.path(key), strings.NewReader(string(b)))
+	if !s.dirReady.Load() {
+		if err := os.MkdirAll(s.dir, 0o755); err != nil {
+			return err
+		}
+		s.dirReady.Store(true)
+	}
+	p := s.path(key)
+	err = natomic.WriteFile(p, bytes.NewReader(b))
+	if err != nil {
+		// natefinch/atomic 使用 fmt.Errorf("%v") 包装错误，不保留底层 os.ErrNotExist 链；
+		// 写失败时探测一次目录是否存在，若目录缺失则补建并重试。
+		_, statErr := os.Stat(s.dir)
+		if errors.Is(err, os.ErrNotExist) || errors.Is(statErr, os.ErrNotExist) {
+			if mkErr := os.MkdirAll(s.dir, 0o755); mkErr != nil {
+				return mkErr
+			}
+			s.dirReady.Store(true)
+			err = natomic.WriteFile(p, bytes.NewReader(b))
+		}
+	}
+	return err
 }
 
 // Clear 删除断点。
@@ -113,13 +133,27 @@ func (s *Store) Clear(key string) error {
 	return nil
 }
 
+var keySanitizer = strings.NewReplacer(
+	"/", "_",
+	`\`, "_",
+	":", "_",
+	"..", "_",
+	"*", "_",
+	"?", "_",
+	`"`, "_",
+	"<", "_",
+	">", "_",
+	"|", "_",
+	"\x00", "_",
+)
+
 // path 把 key 映射到磁盘路径。
 //
 // 输入：key
 // 输出：合法文件名
-// 预期：只保留 key 的安全性无关字符替换，避免出现子目录
+// 预期：替换所有跨平台（含 Windows）非法路径字符与穿越段，避免出现子目录
 func (s *Store) path(key string) string {
-	safe := strings.NewReplacer("/", "_", "\\", "_", ":", "_", "..", "_").Replace(key)
+	safe := keySanitizer.Replace(key)
 	safe = cmp.Or(safe, "unnamed")
 	return filepath.Join(s.dir, safe+".json")
 }

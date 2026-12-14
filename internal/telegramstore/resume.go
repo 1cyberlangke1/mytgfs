@@ -154,7 +154,8 @@ func (s *Store) UploadResumable(ctx context.Context, r io.ReaderAt, size int64, 
 //
 // 输入：ch 已解析的频道；r/size/key/name/mime/caption 文件与断点信息；o 上传选项
 // 输出：上传好的 Part；失败返回原始错误
-// 预期：分片走断点续传；服务端临时区失效时清断点整份重传一次
+// 预期：分片走断点续传；服务端临时区失效时清断点整份重传一次；
+// 小文件正常传完不落断点，sendUploaded 失败时再补落盘以便重试跳过分片
 func (s *Store) uploadOnce(ctx context.Context, ch *tg.Channel, r io.ReaderAt, size int64, key, name, mime, caption string, o uploadOpts) (*Part, error) {
 	peer := &tg.InputPeerChannel{ChannelID: ch.ID, AccessHash: ch.AccessHash}
 	// 缩略图先传：失败只丢缩略图，不阻断主文件
@@ -163,6 +164,7 @@ func (s *Store) uploadOnce(ctx context.Context, ch *tg.Channel, r io.ReaderAt, s
 	partSize := uploadPartSizeFor(size)
 	total := partsOf(size, partSize)
 	resume, done := s.loadResume(key, partSize, total)
+	hadResume := resume != nil
 	if resume == nil {
 		resume, done = s.newResume(partSize, total)
 	} else if len(done) > 0 {
@@ -175,6 +177,7 @@ func (s *Store) uploadOnce(ctx context.Context, ch *tg.Channel, r io.ReaderAt, s
 		}
 		// 服务端临时区已过期或分片状态对不上：清断点整份重传一次
 		s.clearResume(key)
+		hadResume = false
 		resume, done = s.newResume(partSize, total)
 		if err := s.sendParts(ctx, r, size, resume, done, key, o.progress); err != nil {
 			return nil, err
@@ -182,23 +185,33 @@ func (s *Store) uploadOnce(ctx context.Context, ch *tg.Channel, r io.ReaderAt, s
 	}
 	part, err := s.sendUploaded(ctx, peer, resume, size, name, mime, caption, thumb)
 	if err == nil {
-		s.clearResume(key)
+		if hadResume || s.hasSavedResume(key) {
+			s.clearResume(key)
+		}
 		return part, nil
 	}
 	if !IsUploadStateError(err) {
+		// 分片已全部传完但 sendMedia 失败：此时补落盘断点，重试可直接跳过分片上传
+		s.saveResume(key, resume, done)
 		return nil, err
 	}
 	// 服务端临时文件过期或片数不符：清断点，整份重传一次
 	s.clearResume(key)
+	hadResume = false
 	resume, done = s.newResume(partSize, total)
 	if err := s.sendParts(ctx, r, size, resume, done, key, o.progress); err != nil {
 		return nil, err
 	}
 	part, err = s.sendUploaded(ctx, peer, resume, size, name, mime, caption, thumb)
 	if err != nil {
+		if !IsUploadStateError(err) {
+			s.saveResume(key, resume, done)
+		}
 		return nil, err
 	}
-	s.clearResume(key)
+	if hadResume || s.hasSavedResume(key) {
+		s.clearResume(key)
+	}
 	return part, nil
 }
 
@@ -225,7 +238,8 @@ func IsUploadStateError(err error) bool {
 // 输入：r 随机读源；size 总字节；resume 断点（含 file_id）；done 已完成位图；key 断点键；
 // progress 可选的字节进度回调（每片落地后按已传字节调用）
 // 输出：error；任一分片失败即取消其余分片
-// 预期：顺序无关，Telegram 按 file_part 组装；断点按 resumeSaveInterval 定时落盘
+// 预期：顺序无关，Telegram 按 file_part 组装；断点按 resumeSaveInterval 定时落盘，
+// 正常结束不再无条件落盘，仅在失败或中断时落盘保存已完成进度
 func (s *Store) sendParts(ctx context.Context, r io.ReaderAt, size int64, resume *UploadResume, done map[int]bool, key string, progress func(done, size int64)) error {
 	total := resume.TotalParts
 	partSize := resume.PartSize
@@ -331,9 +345,14 @@ func (s *Store) sendParts(ctx context.Context, r io.ReaderAt, size int64, resume
 
 	mu.Lock()
 	err := firstErr
-	snap := maps.Clone(done)
+	var snap map[int]bool
+	if err != nil {
+		snap = maps.Clone(done)
+	}
 	mu.Unlock()
-	s.saveResume(key, resume, snap)
+	if err != nil {
+		s.saveResume(key, resume, snap)
+	}
 	return err
 }
 

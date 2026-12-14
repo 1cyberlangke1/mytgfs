@@ -50,7 +50,7 @@ type coverEntry struct {
 // CoverProvider 把面板的封面请求路由到具体卷。
 //
 // 字节缓存没有过期时间：第三方客户端也不轮询头像，
-// 靠频道更新流（pts 变化）失效重建，自己写头像时同样失效。
+// 靠频道更新流（MetaChanged）失效重建，自己写头像时同样失效。
 // 输入：lookup 按卷名找卷；set 写频道头像（user 会话）；cacheDir 字节缓存目录（空只用内存）
 // 输出：实现 web.CoverSource 的四个方法
 // 预期：卷被删/未挂载时 HasVolume 返回 false，面板显示 404 而不是 500
@@ -58,9 +58,14 @@ type CoverProvider struct {
 	lookup func(name string) (coverVolume, bool)
 	set    func(ctx context.Context, channelID int64, jpeg []byte) error
 	// grant 用 user 会话把 bot 补成管理员（老卷缺 ChangeInfo 时用）
-	grant    func(ctx context.Context, channelID, accessHash int64, botUsername string) error
-	cacheDir string
-	bus      *push.Hub
+	grant func(ctx context.Context, channelID, accessHash int64, botUsername string) error
+	// autoSync 返回自动增量同步是否开启；开启时磁盘封面命中跳过冷启动 verifyLater 回源
+	autoSync func() bool
+	// cachedBot / rememberBot 复用 App 侧的 bot 用户名缓存，补权时减少额外 RPC
+	cachedBot   func() string
+	rememberBot func(string)
+	cacheDir    string
+	bus         *push.Hub
 
 	mu    sync.Mutex
 	cache map[int64]coverEntry
@@ -93,6 +98,20 @@ func NewCoverProvider(a *App, lookup func(name string) (*VolumeFS, bool), cacheD
 		// 老卷缺这项权限，SetTitle 会自动补一次再重试
 		grant: func(ctx context.Context, channelID, accessHash int64, botUsername string) error {
 			return a.GrantChannelBot(ctx, channelID, accessHash, botUsername)
+		},
+		autoSync: func() bool {
+			return a != nil && a.Config().Mount.SyncOn()
+		},
+		cachedBot: func() string {
+			if a == nil {
+				return ""
+			}
+			return a.CachedBotUsername()
+		},
+		rememberBot: func(name string) {
+			if a != nil {
+				a.RememberBotUsername(name)
+			}
 		},
 		cacheDir:  cacheDir,
 		bus:       a.Bus(),
@@ -171,11 +190,19 @@ func (p *CoverProvider) SetTitle(ctx context.Context, vol, title string) error {
 //
 // 输入：v 目标卷（含 store 与频道号）
 // 输出：error；bot 用户名读不到或补授权失败时返回
-// 预期：只在 bot 改标题被 CHAT_ADMIN_REQUIRED 拒绝时调用，一次性修复老卷
+// 预期：优先复用 App 缓存的 bot 用户名，未命中时再走 store.BotUsername 并回写缓存
 func (p *CoverProvider) grantBot(ctx context.Context, v coverVolume) error {
+	if p.cachedBot != nil {
+		if cached := p.cachedBot(); cached != "" {
+			return p.grant(ctx, v.chatID, 0, cached)
+		}
+	}
 	name, err := v.store.BotUsername(ctx)
 	if err != nil {
 		return err
+	}
+	if p.rememberBot != nil {
+		p.rememberBot(name)
 	}
 	return p.grant(ctx, v.chatID, 0, name)
 }
@@ -184,7 +211,7 @@ func (p *CoverProvider) grantBot(ctx context.Context, v coverVolume) error {
 //
 // 读取顺序：内存缓存 → 磁盘（冷启动免回源）→ Telegram；
 // 回源失败时用内存/磁盘旧图顶上，面板不白屏。
-// 缓存永不过期：频道 pts 变化（含换头像）由同步循环触发 InvalidateVolume 失效重建。
+// 自动增量同步开启时磁盘命中跳过冷启动无条件 verifyLater 回源，交给同步流的 MetaChanged 触发刷新。
 func (p *CoverProvider) CoverImage(ctx context.Context, vol string) ([]byte, string, error) {
 	cv, ok := p.lookup(vol)
 	if !ok {
@@ -199,11 +226,13 @@ func (p *CoverProvider) CoverImage(ctx context.Context, vol string) ([]byte, str
 	}
 
 	// 冷启动/缓存失效后：磁盘上有上一张就直接用，不阻塞面板；
-	// 版本异步核对，外部换头像后被纠正并推送
+	// 自动同步关闭时才异步核对版本，开启时交给增量同步的 MetaChanged 触发刷新
 	if p.cacheDir != "" {
 		if data, version, found := p.diskCover(cv.chatID); found {
 			p.remember(cv.chatID, version, data)
-			p.verifyLater(cv, version)
+			if p.autoSync == nil || !p.autoSync() {
+				p.verifyLater(cv, version)
+			}
 			return data, version, nil
 		}
 	}
@@ -226,7 +255,7 @@ func (p *CoverProvider) CoverImage(ctx context.Context, vol string) ([]byte, str
 	return data, version, nil
 }
 
-// InvalidateVolume 使该卷的头像缓存失效（同步循环发现频道更新时调用）。
+// InvalidateVolume 使该卷的头像缓存失效（同步循环发现频道资料变更时调用）。
 //
 // 输入：vol 卷名
 // 输出：无

@@ -13,10 +13,17 @@ import (
 	"strconv"
 
 	"mytgfs/internal/index"
+	"mytgfs/internal/telegramstore"
 )
 
 // channelCache 用卷的本地索引 meta 表存 access_hash。
 type channelCache struct{ idx *index.Index }
+
+// NewChannelCache 返回基于卷索引 meta 表的频道 access_hash 缓存，
+// 可同时注入 telegramstore.Store 与 sync.TelegramChannelDiffer。
+func NewChannelCache(idx *index.Index) telegramstore.ChannelCache {
+	return channelCache{idx: idx}
+}
 
 // channelCacheKey 返回某个频道的缓存键。
 //

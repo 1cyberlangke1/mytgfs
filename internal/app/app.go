@@ -11,9 +11,13 @@ import (
 	"cmp"
 	"context"
 	"fmt"
+	"slices"
+	"strings"
 	"sync"
+	"time"
 
 	"github.com/gotd/td/tg"
+	"golang.org/x/sync/singleflight"
 
 	"mytgfs/internal/channel"
 	"mytgfs/internal/config"
@@ -38,7 +42,13 @@ const (
 	DefaultKeyPath         = config.DefaultKeyPath
 	// DefaultVolumeName 是无 [[volumes]] 段时的隐式卷名。
 	DefaultVolumeName = "mytgfs"
+
+	// channelsCacheTTL 是 App.Channels() 的短缓存有效期，减少反复开弹窗重复拉 MessagesGetDialogs。
+	channelsCacheTTL = 30 * time.Second
 )
+
+// channelsSingleflightTimeout 限制频道列表 singleflight 回源的最长运行时间。
+var channelsSingleflightTimeout = 30 * time.Second
 
 // Options 是装配参数。
 type Options struct {
@@ -82,6 +92,20 @@ type App struct {
 	mu   sync.RWMutex
 	cfg  config.Config
 	opts Options
+
+	// channelsMu 保护 30s 短 TTL 频道列表缓存，channelsSF 合并并发回源。
+	channelsMu    sync.Mutex
+	channelsCache []channel.Item
+	channelsAt    time.Time
+	channelsSF    singleflight.Group
+	// fetchChannels / now 为同包单测注入点；生产路径为 nil
+	fetchChannels func(ctx context.Context) ([]channel.Item, error)
+	now           func() time.Time
+
+	// botUserMu 缓存已读取过的 bot 用户名，建卷/补权时优先复用，避免反复起 withBotAPI。
+	botUserMu    sync.Mutex
+	botUser      string
+	fetchBotUser func(ctx context.Context) (string, error)
 }
 
 // Load 读取配置。
@@ -95,6 +119,32 @@ func Load(opts Options) (*App, error) {
 		return nil, err
 	}
 	return &App{cfg: cfg, opts: opts}, nil
+}
+
+// clock 返回当前时刻（测试可注入假时钟）。
+func (a *App) clock() time.Time {
+	if a.now != nil {
+		return a.now()
+	}
+	return time.Now()
+}
+
+// CachedBotUsername 返回已缓存的 bot 用户名（不含 @）；未缓存时返回空串。
+func (a *App) CachedBotUsername() string {
+	a.botUserMu.Lock()
+	defer a.botUserMu.Unlock()
+	return a.botUser
+}
+
+// RememberBotUsername 记录已解析的 bot 用户名（自动去除空白与前缀 @）。
+func (a *App) RememberBotUsername(name string) {
+	clean := strings.TrimPrefix(strings.TrimSpace(name), "@")
+	if clean == "" {
+		return
+	}
+	a.botUserMu.Lock()
+	a.botUser = clean
+	a.botUserMu.Unlock()
 }
 
 // Config 返回底层配置快照，供调用方读取并发数、端口等只读字段。
@@ -171,28 +221,97 @@ func (a *App) Index(volumeName string) (*index.Index, error) {
 	return index.Open(datadir.Path("index-" + volumeName + ".db"))
 }
 
-// Channels 用 user 会话列出当前账号可管理的频道。
+// Channels 用 user 会话列出当前账号可管理的频道，带 30s 短 TTL 缓存与 singleflight 去重。
 //
 // 输入：ctx（整体超时由调用方决定）
 // 输出：频道列表，含原始 id 与 -100... 形式的 chat_id
 // 预期：
-//   - 临时开一条 user 连接，取完列表立即退出，不常驻
-//   - 只返回自己创建或有管理权限的频道/超级群；bot 会话无法列出对话
+//   - 30s 内重复调用直接返回缓存副本，避免反复开 user 短连接拉 MessagesGetDialogs
+//   - 并发未命中经 singleflight 合并为一次回源，首个调用方取消不连累搭便车请求
 //   - user 会话文件不存在时返回 ErrUserSessionMissing
 func (a *App) Channels(ctx context.Context) ([]channel.Item, error) {
-	var items []channel.Item
-	err := a.withUserAPI(ctx, func(ctx context.Context, api *tg.Client) error {
-		list, lerr := channel.List(ctx, api)
-		if lerr != nil {
-			return lerr
+	return a.channels(ctx, false)
+}
+
+// ChannelsFresh 绕过 30s 缓存强制回源刷新可管理频道列表。
+func (a *App) ChannelsFresh(ctx context.Context) ([]channel.Item, error) {
+	return a.channels(ctx, true)
+}
+
+// InvalidateChannels 立即清空频道列表短缓存。
+func (a *App) InvalidateChannels() {
+	a.channelsMu.Lock()
+	a.channelsCache = nil
+	a.channelsAt = time.Time{}
+	a.channelsMu.Unlock()
+}
+
+func (a *App) channels(ctx context.Context, force bool) ([]channel.Item, error) {
+	if !force {
+		a.channelsMu.Lock()
+		if !a.channelsAt.IsZero() && a.clock().Sub(a.channelsAt) < channelsCacheTTL {
+			items := slices.Clone(a.channelsCache)
+			a.channelsMu.Unlock()
+			return items, nil
 		}
-		items = list
-		return nil
-	})
-	if err != nil {
+		a.channelsMu.Unlock()
+	}
+	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	return items, nil
+
+	sfKey := "list"
+	if force {
+		sfKey = "list:force"
+	}
+	chRes := a.channelsSF.DoChan(sfKey, func() (any, error) {
+		if !force {
+			a.channelsMu.Lock()
+			if !a.channelsAt.IsZero() && a.clock().Sub(a.channelsAt) < channelsCacheTTL {
+				items := slices.Clone(a.channelsCache)
+				a.channelsMu.Unlock()
+				return items, nil
+			}
+			a.channelsMu.Unlock()
+		}
+		sfCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), channelsSingleflightTimeout)
+		defer cancel()
+
+		var (
+			items []channel.Item
+			err   error
+		)
+		if a.fetchChannels != nil {
+			items, err = a.fetchChannels(sfCtx)
+		} else {
+			err = a.withUserAPI(sfCtx, func(ctx context.Context, api *tg.Client) error {
+				list, lerr := channel.List(ctx, api)
+				if lerr != nil {
+					return lerr
+				}
+				items = list
+				return nil
+			})
+		}
+		if err != nil {
+			return nil, err
+		}
+		a.channelsMu.Lock()
+		a.channelsCache = slices.Clone(items)
+		a.channelsAt = a.clock()
+		a.channelsMu.Unlock()
+		return items, nil
+	})
+
+	select {
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	case res := <-chRes:
+		if res.Err != nil {
+			return nil, res.Err
+		}
+		return slices.Clone(res.Val.([]channel.Item)), nil
+	}
 }
 
 // Session 是 Run 回调内可用的已连接卷。

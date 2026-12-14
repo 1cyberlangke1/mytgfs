@@ -4,16 +4,21 @@ package web
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"net/http"
 	"os"
 	"path"
+	"strconv"
 	"strings"
 	"time"
 
 	"mytgfs/internal/fm"
 	"mytgfs/internal/i18n"
 )
+
+const maxAllFiles = 50000
 
 // fileItem 是前端 FileItem 的序列化形态；id 直接用绝对路径。
 type fileItem struct {
@@ -100,7 +105,7 @@ func walkAll(ctx context.Context, m fm.Files, vol, dir string, out *[]fileItem, 
 	if depth > 32 {
 		return true, nil
 	}
-	if len(*out) >= 50000 {
+	if len(*out) >= maxAllFiles {
 		return true, nil
 	}
 	entries, err := m.List(ctx, dir)
@@ -126,6 +131,69 @@ func walkAll(ctx context.Context, m fm.Files, vol, dir string, out *[]fileItem, 
 	return false, nil
 }
 
+// listAllFiles 优先走单次索引查询收集整卷条目；底层不支持时平滑回落 walkAll。
+func listAllFiles(ctx context.Context, m fm.Files, vol string) ([]fileItem, bool, error) {
+	if lister, ok := m.(fm.AllLister); ok {
+		entries, err := lister.ListAll(ctx)
+		if err == nil {
+			truncated := false
+			if len(entries) > maxAllFiles {
+				entries = entries[:maxAllFiles]
+				truncated = true
+			}
+			out := make([]fileItem, 0, len(entries))
+			for _, e := range entries {
+				if e.Path == "" || e.Path == "/" {
+					continue
+				}
+				out = append(out, toFileItem(vol, e.Path, fm.Entry{
+					Name: path.Base(e.Path),
+					Dir:  e.Dir,
+					Size: e.Size,
+					Mod:  e.Mod,
+				}))
+			}
+			return out, truncated, nil
+		}
+		if !errors.Is(err, errors.ErrUnsupported) {
+			return nil, false, err
+		}
+	}
+	out := make([]fileItem, 0, 64)
+	truncated, err := walkAll(ctx, m, vol, "/", &out, 0)
+	return out, truncated, err
+}
+
+// filesETag 基于整卷条目元信息生成强 ETag 摘要（不含双引号）。
+func filesETag(vol string, items []fileItem, truncated bool) string {
+	h := sha256.New()
+	var buf [32]byte
+	h.Write([]byte(vol))
+	h.Write([]byte{0})
+	if truncated {
+		h.Write([]byte{'1', 0})
+	} else {
+		h.Write([]byte{'0', 0})
+	}
+	h.Write(strconv.AppendInt(buf[:0], int64(len(items)), 10))
+	h.Write([]byte{0})
+	for _, it := range items {
+		h.Write([]byte(it.ID))
+		h.Write([]byte{0})
+		if it.IsDir {
+			h.Write([]byte{'d'})
+		} else {
+			h.Write([]byte{'f'})
+		}
+		h.Write(strconv.AppendInt(buf[:0], it.Size, 10))
+		h.Write([]byte{0})
+		h.Write([]byte(it.UpdatedAt))
+		h.Write([]byte{0})
+	}
+	sum := h.Sum(nil)
+	return hex.EncodeToString(sum[:16])
+}
+
 // handleAPIFiles 列目录或整卷。
 func handleAPIFiles(api *filesAPI) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
@@ -141,13 +209,19 @@ func handleAPIFiles(api *filesAPI) http.HandlerFunc {
 			return
 		}
 		if q.Get("all") == "1" {
-			out := make([]fileItem, 0, 64)
-			truncated, err := walkAll(r.Context(), m, vol, "/", &out, 0)
+			out, truncated, err := listAllFiles(r.Context(), m, vol)
 			if err != nil {
 				replyJSONError(w, http.StatusBadGateway, fmError(err))
 				return
 			}
-			replyJSON(w, http.StatusOK, map[string]any{"files": out, "truncated": truncated})
+			tag := filesETag(vol, out, truncated)
+			w.Header().Set("ETag", `"`+tag+`"`)
+			w.Header().Set("Cache-Control", "no-cache")
+			if etagMatches(r.Header.Get("If-None-Match"), tag) {
+				w.WriteHeader(http.StatusNotModified)
+				return
+			}
+			replyJSONWithCache(w, http.StatusOK, map[string]any{"files": out, "truncated": truncated}, "no-cache")
 			return
 		}
 		dir := normalizeDir(q.Get("dir"))

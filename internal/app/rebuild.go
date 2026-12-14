@@ -43,7 +43,7 @@ func (a *App) AllNodes(ctx context.Context, channelID int64) ([]telegramstore.No
 		if rerr != nil {
 			return rerr
 		}
-		h := &tgsync.TelegramHistory{API: c.API(), ChannelID: ch.ChannelID}
+		h := &tgsync.TelegramHistory{API: c.API(), ChannelID: ch.ChannelID, AccessHash: ch.AccessHash}
 		var herr error
 		nodes, herr = h.AllNodes(ctx)
 		return herr

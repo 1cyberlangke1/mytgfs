@@ -2,9 +2,9 @@ package telegramstore
 
 // 频道头像读取：封面不再是卷里的文件，而是频道本身的头像。
 //
-// 读：channels.getFullChannel → ChannelFull.chatPhoto → 下载最大尺寸。
+// 读：channels.getFullChannel → ChannelFull.chatPhoto → 下载最大尺寸，
+// 同时从 full.Chats 回填频道标题与 access_hash，避免 CoverVersion 与 Title 双打回源。
 // 写由 app.SetChannelPhoto 用 user 会话完成（需要 canChangeInfo）。
-// 元数据带短缓存，避免每次面板轮询都打一次 full info。
 
 import (
 	"context"
@@ -18,7 +18,7 @@ import (
 	"mytgfs/internal/i18n"
 )
 
-// 头像元数据缓存没有过期时间：频道 pts 变化（含换头像）由同步循环调用
+// 头像元数据缓存没有过期时间：频道资料变更由同步循环调用
 // InvalidateCover 失效，与第三方客户端一致靠更新流，不轮询。
 
 // ErrNoCover 表示频道当前没有头像。
@@ -115,9 +115,9 @@ func (s *Store) coverImage(ctx context.Context, force bool) ([]byte, string, err
 //
 // 输入：ctx
 // 输出：Telegram 侧显示名；频道不可见时返回错误
-// 预期：与头像共用 resolve 的频道缓存，频道更新（pts 变化）后由
-// InvalidateCover 一并失效，下次读取即回源；
-// 本地只缓存 access_hash 时，这里补一次 getChannels 拿标题
+// 预期：与头像共用频道缓存，coverPhoto 拉 full info 时顺手回填 Title，
+// 避免每卷双打 ChannelsGetFullChannel + ChannelsGetChannels；
+// 本地只缓存 access_hash 且尚未拉过 full info 时，补一次 getChannels 拿标题
 func (s *Store) Title(ctx context.Context) (string, error) {
 	s.mu.Lock()
 	ch := s.channel
@@ -159,8 +159,16 @@ func (s *Store) setTitle(ctx context.Context, title string) error {
 //
 // 输入：ctx
 // 输出：用户名；bot 会话被拒绝或没有用户名时返回错误
-// 预期：只读一次 users.getUsers；供 user 会话按用户名解析 bot 再补授权
+// 预期：成功读取后缓存在 Store 内，避免同会话重复调 users.getUsers
 func (s *Store) BotUsername(ctx context.Context) (string, error) {
+	s.botUserMu.Lock()
+	if s.botUser != "" {
+		name := s.botUser
+		s.botUserMu.Unlock()
+		return name, nil
+	}
+	s.botUserMu.Unlock()
+
 	users, err := s.api.UsersGetUsers(ctx, []tg.InputUserClass{&tg.InputUserSelf{}})
 	if err != nil {
 		return "", err
@@ -170,6 +178,9 @@ func (s *Store) BotUsername(ctx context.Context) (string, error) {
 			if user.Username == "" {
 				return "", fmt.Errorf("%s", i18n.T("err.bot_no_username"))
 			}
+			s.botUserMu.Lock()
+			s.botUser = user.Username
+			s.botUserMu.Unlock()
 			return user.Username, nil
 		}
 	}
@@ -180,7 +191,7 @@ func (s *Store) BotUsername(ctx context.Context) (string, error) {
 //
 // 输入：无
 // 输出：无
-// 预期：外部会话写头像、或同步循环看到频道更新（标题/头像/权限）后调用；
+// 预期：外部会话写头像、或同步循环看到频道资料变更（标题/头像）后调用；
 // 下一次 CoverVersion/CoverImage/Title 强制回源
 func (s *Store) InvalidateCover() {
 	s.photoMu.Lock()
@@ -194,54 +205,114 @@ func (s *Store) InvalidateCover() {
 	s.mu.Unlock()
 }
 
-// coverPhoto 返回头像 id 与元数据，带 TTL 缓存。
+// coverPhoto 返回头像 id 与元数据，并从 full.Chats 顺手回填频道标题与 access_hash。
 //
 // 输入：ctx；force 为 true 时忽略缓存
 // 输出：photo id（无头像为 0）；*tg.Photo（无头像为 nil）
-// 预期：只缓存成功结果；查询失败不污染缓存
+// 预期：只缓存成功结果；并发回源经 singleflight 合并，首个调用方取消不连累搭便车请求
 func (s *Store) coverPhoto(ctx context.Context, force bool) (int64, *tg.Photo, error) {
-	s.photoMu.Lock()
-	if !force && s.photoOK {
-		p := s.photo
+	if !force {
+		s.photoMu.Lock()
+		if s.photoOK {
+			p := s.photo
+			s.photoMu.Unlock()
+			if p == nil {
+				return 0, nil, nil
+			}
+			return p.ID, p, nil
+		}
 		s.photoMu.Unlock()
+	}
+	if err := ctx.Err(); err != nil {
+		return 0, nil, err
+	}
+
+	sfKey := "cover"
+	if force {
+		sfKey = "cover:force"
+	}
+	chRes := s.metaSF.DoChan(sfKey, func() (any, error) {
+		if !force {
+			s.photoMu.Lock()
+			if s.photoOK {
+				p := s.photo
+				s.photoMu.Unlock()
+				return p, nil
+			}
+			s.photoMu.Unlock()
+		}
+		sfCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), singleflightTimeout)
+		defer cancel()
+
+		ch, err := s.resolve(sfCtx)
+		if err != nil {
+			return nil, err
+		}
+		full, err := s.api.ChannelsGetFullChannel(sfCtx, &tg.InputChannel{
+			ChannelID:  ch.ID,
+			AccessHash: ch.AccessHash,
+		})
+		if err != nil {
+			return nil, DescribeError(fmt.Errorf("%s: %w", i18n.T("err.cover_fetch"), s.noteErr(err)))
+		}
+		var photo *tg.Photo
+		if full != nil {
+			if cf, ok := full.FullChat.(*tg.ChannelFull); ok {
+				if p, ok := cf.GetChatPhoto().(*tg.Photo); ok {
+					photo = p
+				}
+			}
+			// full.Chats 携带最新频道对象（含 Title 与 AccessHash），顺手回填后
+			// 后续 Title() 直接命中内存，避免再打一次 channels.getChannels
+			s.backfillChannel(sfCtx, ch, full.Chats)
+		}
+
+		s.photoMu.Lock()
+		s.photo = photo
+		s.photoAt = time.Now()
+		s.photoOK = true
+		s.photoMu.Unlock()
+		return photo, nil
+	})
+
+	select {
+	case <-ctx.Done():
+		return 0, nil, ctx.Err()
+	case res := <-chRes:
+		if res.Err != nil {
+			return 0, nil, res.Err
+		}
+		p, _ := res.Val.(*tg.Photo)
 		if p == nil {
 			return 0, nil, nil
 		}
 		return p.ID, p, nil
 	}
-	s.photoMu.Unlock()
+}
 
-	ch, err := s.resolve(ctx)
-	if err != nil {
-		return 0, nil, err
-	}
-	full, err := s.api.ChannelsGetFullChannel(ctx, &tg.InputChannel{
-		ChannelID:  ch.ID,
-		AccessHash: ch.AccessHash,
-	})
-	if err != nil {
-		return 0, nil, DescribeError(fmt.Errorf("%s: %w", i18n.T("err.cover_fetch"), s.noteErr(err)))
-	}
-	var photo *tg.Photo
-	if full != nil {
-		if cf, ok := full.FullChat.(*tg.ChannelFull); ok {
-			if p, ok := cf.GetChatPhoto().(*tg.Photo); ok {
-				photo = p
-			}
+// backfillChannel 从 full.Chats 回填当前频道的 Title 与 AccessHash。
+func (s *Store) backfillChannel(ctx context.Context, resolved *tg.Channel, chats []tg.ChatClass) {
+	for _, chat := range chats {
+		c, ok := chat.(*tg.Channel)
+		if !ok {
+			continue
 		}
+		if resolved != nil && resolved.ID != 0 && c.ID != resolved.ID && c.ID != s.channelID {
+			continue
+		}
+		updated := *c
+		if updated.AccessHash == 0 && resolved != nil {
+			updated.AccessHash = resolved.AccessHash
+		}
+		s.mu.Lock()
+		s.channel = &updated
+		cache := s.cache
+		s.mu.Unlock()
+		if cache != nil && updated.AccessHash != 0 {
+			_ = cache.SaveAccessHash(context.WithoutCancel(ctx), s.channelID, updated.AccessHash)
+		}
+		return
 	}
-
-	s.photoMu.Lock()
-	s.photo = photo
-	s.photoAt = time.Now()
-	s.photoOK = true
-	if photo == nil {
-		s.photoMu.Unlock()
-		return 0, nil, nil
-	}
-	id := photo.ID
-	s.photoMu.Unlock()
-	return id, photo, nil
 }
 
 // largestPhotoSize 取面积最大的尺寸档。

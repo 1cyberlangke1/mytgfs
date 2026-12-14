@@ -31,9 +31,18 @@ type ChannelDiffAPI interface {
 type TelegramChannelDiffer struct {
 	API       ChannelDiffAPI
 	ChannelID int64
+	// Cache 可选：与 Store 共用频道 access_hash 本地缓存，冷启动零次 ChannelsGetChannels
+	Cache telegramstore.ChannelCache
 
 	mu      sync.Mutex
 	channel *tg.Channel // bot 视角解析一次，含正确的 access_hash
+}
+
+// SetChannelCache 注入频道 access_hash 本地缓存；nil 表示不缓存。
+func (d *TelegramChannelDiffer) SetChannelCache(c telegramstore.ChannelCache) {
+	d.mu.Lock()
+	d.Cache = c
+	d.mu.Unlock()
 }
 
 // ChannelDifference 请求 pts 之后的频道差异。
@@ -54,13 +63,11 @@ func (d *TelegramChannelDiffer) ChannelDifference(ctx context.Context, pts, limi
 	})
 	if err != nil {
 		// access_hash 与登录 session 绑定：换会话/频道迁移后旧值会一直失败。
-		// 丢掉缓存重解析一次，而不是让增量同步僵到进程重启
+		// 丢掉内存与持久化缓存重解析一次，而不是让增量同步僵到进程重启
 		if !channel.IsStale(err) {
 			return Difference{}, err
 		}
-		d.mu.Lock()
-		d.channel = nil
-		d.mu.Unlock()
+		d.dropChannel(ctx)
 		ch, cerr := d.channelOf(ctx)
 		if cerr != nil {
 			return Difference{}, cerr
@@ -78,15 +85,16 @@ func (d *TelegramChannelDiffer) ChannelDifference(ctx context.Context, pts, limi
 
 	switch v := res.(type) {
 	case *tg.UpdatesChannelDifferenceEmpty:
-		return Difference{Pts: v.Pts, Final: true}, nil
+		return Difference{Pts: v.Pts, Final: true, Timeout: v.Timeout}, nil
 	case *tg.UpdatesChannelDifference:
 		changed, nodes := diffNodesOf(v.NewMessages, editedMessages(v.OtherUpdates))
 		return Difference{
-			Pts:     v.Pts,
-			Final:   v.Final,
-			Changed: changed,
-			Deleted: deletedIDs(v.OtherUpdates),
-			Nodes:   nodes,
+			Pts:         v.Pts,
+			Final:       v.Final,
+			MetaChanged: hasMetaChange(v.NewMessages, v.OtherUpdates),
+			Changed:     changed,
+			Deleted:     deletedIDs(v.OtherUpdates),
+			Nodes:       nodes,
 		}, nil
 	case *tg.UpdatesChannelDifferenceTooLong:
 		newPts := 0
@@ -94,22 +102,58 @@ func (d *TelegramChannelDiffer) ChannelDifference(ctx context.Context, pts, limi
 			newPts = dlg.Pts
 		}
 		changed, nodes := diffNodesOf(v.Messages, nil)
-		return Difference{Pts: newPts, Final: true, TooLong: true, Changed: changed, Nodes: nodes}, nil
+		return Difference{
+			Pts:         newPts,
+			Final:       true,
+			TooLong:     true,
+			MetaChanged: true,
+			Timeout:     v.Timeout,
+			Changed:     changed,
+			Nodes:       nodes,
+		}, nil
 	}
 	return Difference{}, fmt.Errorf(i18n.T("err.unknown_diff_type"), res)
 }
 
-// channelOf 解析并缓存 bot 视角的频道。
+// dropChannel 清空内存与持久化缓存中的频道 access_hash。
+func (d *TelegramChannelDiffer) dropChannel(ctx context.Context) {
+	d.mu.Lock()
+	d.channel = nil
+	cache := d.Cache
+	d.mu.Unlock()
+	if cache != nil {
+		_ = cache.DropAccessHash(context.WithoutCancel(ctx), d.ChannelID)
+	}
+}
+
+// channelOf 解析并缓存 bot 视角的频道，优先复用 ChannelCache。
 //
 // 输入：ctx
 // 输出：含 access_hash 的频道
-// 预期：access_hash 与 session 绑定，换 session 后需新建 differ
+// 预期：命中本地缓存时零次 ChannelsGetChannels；过期后由 dropChannel 清盘重试
 func (d *TelegramChannelDiffer) channelOf(ctx context.Context) (*tg.Channel, error) {
 	d.mu.Lock()
-	defer d.mu.Unlock()
 	if d.channel != nil {
-		return d.channel, nil
+		ch := d.channel
+		d.mu.Unlock()
+		return ch, nil
 	}
+	cache := d.Cache
+	d.mu.Unlock()
+
+	if cache != nil {
+		if hash, ok, err := cache.LoadAccessHash(ctx, d.ChannelID); err == nil && ok && hash != 0 {
+			ch := &tg.Channel{ID: d.ChannelID, AccessHash: hash}
+			d.mu.Lock()
+			if d.channel == nil {
+				d.channel = ch
+			}
+			got := d.channel
+			d.mu.Unlock()
+			return got, nil
+		}
+	}
+
 	res, err := d.API.ChannelsGetChannels(ctx, []tg.InputChannelClass{
 		&tg.InputChannel{ChannelID: d.ChannelID, AccessHash: 0},
 	})
@@ -118,11 +162,62 @@ func (d *TelegramChannelDiffer) channelOf(ctx context.Context) (*tg.Channel, err
 	}
 	for _, c := range channel.ChatsOf(res) {
 		if ch, ok := c.(*tg.Channel); ok {
+			d.mu.Lock()
 			d.channel = ch
+			cache := d.Cache
+			d.mu.Unlock()
+			if cache != nil && ch.AccessHash != 0 {
+				_ = cache.SaveAccessHash(context.WithoutCancel(ctx), d.ChannelID, ch.AccessHash)
+			}
 			return ch, nil
 		}
 	}
 	return nil, ChannelUnavailableError{ChannelID: d.ChannelID}
+}
+
+// isMetaAction 判断消息是否为频道头像或标题变更服务消息。
+func isMetaAction(mc tg.MessageClass) bool {
+	svc, ok := mc.(*tg.MessageService)
+	if !ok || svc == nil {
+		return false
+	}
+	switch svc.Action.(type) {
+	case *tg.MessageActionChatEditPhoto,
+		*tg.MessageActionChatDeletePhoto,
+		*tg.MessageActionChatEditTitle:
+		return true
+	}
+	return false
+}
+
+// hasMetaChange 检查差异消息与更新流中是否包含频道头像/标题变更。
+func hasMetaChange(msgs []tg.MessageClass, updates []tg.UpdateClass) bool {
+	for _, mc := range msgs {
+		if isMetaAction(mc) {
+			return true
+		}
+	}
+	for _, u := range updates {
+		switch v := u.(type) {
+		case *tg.UpdateNewChannelMessage:
+			if isMetaAction(v.Message) {
+				return true
+			}
+		case *tg.UpdateNewMessage:
+			if isMetaAction(v.Message) {
+				return true
+			}
+		case *tg.UpdateEditChannelMessage:
+			if isMetaAction(v.Message) {
+				return true
+			}
+		case *tg.UpdateEditMessage:
+			if isMetaAction(v.Message) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // diffNodesOf 合并两批消息并直接解析节点内容，避免后续再按消息号逐条回查。

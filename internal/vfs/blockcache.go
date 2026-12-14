@@ -2,7 +2,7 @@ package vfs
 
 // 读块缓存：全进程所有卷共享同一份远端块。
 //
-// 输入：块键（卷作用域 + 节点消息号 + 块下标）与块数据
+// 输入：块键（卷作用域 + 节点消息号 + 起始偏移/块下标）与块数据
 // 输出：命中时直接返回字节切片
 // 预期：媒体按窗口反复读取时不重复下载同一块；容量按字节封顶 LRU 淘汰，
 // 闲置超过上限的块顺手回收；不同卷相同消息号靠 scope 隔离绝不串话
@@ -25,11 +25,12 @@ const blockCacheMaxIdle = 5 * time.Minute
 // scope 是 FileSystem 实例的唯一作用域号：不同卷收到的消息号可能重复，
 // 靠 scope 隔离后绝不冲突，也无需等外部 SetVolume 时机；
 // id 用节点消息号：覆盖写会产生新消息号，因此同一 id 的内容不会变；
-// index 是「偏移 / 块大小」；length 是这一块的字节数，
-// 块大小改过之后长度不同，不会把旧块当成同一块。
+// offset 是块的起始字节偏移，index 是「偏移 / 块大小」，length 是这一块的字节数；
+// 即使媒体流与普通下载采用不同块大小，offset + length 也严格区分不同区间。
 type blockKey struct {
 	scope  uint64
 	id     int
+	offset int64
 	index  int64
 	length int
 }
@@ -62,6 +63,24 @@ var sharedCache = newBlockCache(blockCacheBytes)
 // 输出：*blockCache
 // 预期：始终是同一实例，总量受 blockCacheBytes 封顶
 func sharedBlockCache() *blockCache { return sharedCache }
+
+// EvictIdleBlocks 淘汰全进程共享读块缓存中闲置超过 maxIdle 的块。
+//
+// 输入：maxIdle 闲置上限；<=0 时使用默认闲置上限（5 分钟）
+// 输出：无
+// 预期：供桌面/安卓/服务端在空闲或切后台时主动回收堆内存
+func EvictIdleBlocks(maxIdle time.Duration) {
+	sharedCache.EvictIdle(maxIdle)
+}
+
+// ClearBlockCache 清空全进程共享读块缓存，立即释放全部缓存块内存。
+//
+// 输入：无
+// 输出：无
+// 预期：供低内存告警、切后台或进程空闲时主动回收 32MiB 读块缓存
+func ClearBlockCache() {
+	sharedCache.Clear()
+}
 
 // newBlockCache 创建缓存。
 //
@@ -133,6 +152,15 @@ func (c *blockCache) EvictIdle(maxIdle time.Duration) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.evictIdleLocked(c.clock(), maxIdle)
+}
+
+// Clear 清空全部缓存块并归零占用统计。
+func (c *blockCache) Clear() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.ll.Init()
+	clear(c.items)
+	c.used = 0
 }
 
 // Get 取一块。

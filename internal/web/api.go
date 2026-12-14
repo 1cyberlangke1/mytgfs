@@ -5,7 +5,8 @@ package web
 // 契约（全部 camelCase）：
 //
 //	GET  /api/state            卷列表 + 连接状态 + 传输进度 + 设置摘要 + 挂盘状态
-//	GET  /api/files?vol=&dir=  目录直接子项；带 all=1 时返回整卷条目
+//	GET  /api/progress         轻量内存进度（transfers + queue + downloadTasks）
+//	GET  /api/files?vol=&dir=  目录直接子项；带 all=1 时返回整卷条目（支持 ETag/304）
 //	POST /api/files/mkdir      {vol,dir,name}
 //	POST /api/files/move       {vol,paths[],to}
 //	POST /api/files/remove     {vol,paths[]}
@@ -21,10 +22,31 @@ import (
 	"io"
 	"net/http"
 	"strings"
+	"sync"
 
 	"mytgfs/internal/fm"
 	"mytgfs/internal/i18n"
 )
+
+// copyBufSize 是流式拷贝缓冲池的固定块大小（256KiB），减少短命内存分配与 syscall。
+const copyBufSize = 256 << 10
+
+var copyBufPool = sync.Pool{
+	New: func() any {
+		b := make([]byte, copyBufSize)
+		return &b
+	},
+}
+
+func getCopyBuf() *[]byte {
+	return copyBufPool.Get().(*[]byte)
+}
+
+func putCopyBuf(b *[]byte) {
+	if b != nil && len(*b) == copyBufSize {
+		copyBufPool.Put(b)
+	}
+}
 
 // filesAPI 汇总文件管理所需的全部依赖。
 type filesAPI struct {
@@ -33,6 +55,8 @@ type filesAPI struct {
 	// stats 可选：返回卷内文件数与已用字节
 	stats  func(volume string) (files, used int64, ok bool)
 	thumbs *thumbCache
+	// remoteThumb 可选：优先取 Telegram/索引自带缩略图，无可用缩略图时回退原图缩放
+	remoteThumb VideoThumbFunc
 }
 
 // newFilesAPI 构造文件 API；缺少卷或后端时返回 nil。
@@ -107,8 +131,13 @@ func requirePost(w http.ResponseWriter, r *http.Request) bool {
 
 // replyJSON 输出 JSON 响应。
 func replyJSON(w http.ResponseWriter, code int, v any) {
+	replyJSONWithCache(w, code, v, "no-store")
+}
+
+// replyJSONWithCache 输出带指定 Cache-Control 的 JSON 响应。
+func replyJSONWithCache(w http.ResponseWriter, code int, v any, cacheControl string) {
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
-	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("Cache-Control", cacheControl)
 	w.WriteHeader(code)
 	_ = json.NewEncoder(w).Encode(v)
 }

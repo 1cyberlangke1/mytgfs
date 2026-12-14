@@ -17,6 +17,7 @@ import (
 	"github.com/gotd/td/telegram/downloader"
 	"github.com/gotd/td/telegram/thumbnail"
 	"github.com/gotd/td/tg"
+	"golang.org/x/sync/singleflight"
 	"golang.org/x/time/rate"
 
 	"mytgfs/internal/channel"
@@ -26,6 +27,10 @@ import (
 // MaxFileSize 是 Telegram 单条 document 消息的字节上限。
 // 4000 parts × 512 KiB，实测 upload_max_fileparts_default=4000。
 const MaxFileSize int64 = 2_097_152_000
+
+// singleflightTimeout 限制元数据回源 singleflight 闭包的最长运行时间，
+// 配合 context.WithoutCancel 避免首个调用方取消连累搭便车请求，同时防止协程永久挂起。
+var singleflightTimeout = 30 * time.Second
 
 // Part 描述一条已存储的 document 消息。
 type Part struct {
@@ -107,6 +112,13 @@ type Store struct {
 	// cache 把频道 access_hash 存到本地索引，进程重启后省一次 channels.getChannels
 	cache ChannelCache
 
+	// metaSF 合并 loadChannel / coverPhoto / Refresh 的并发回源，避免并发击穿
+	metaSF singleflight.Group
+
+	// botUserMu 缓存当前 bot 会话的用户名，避免反复调 users.getUsers
+	botUserMu sync.Mutex
+	botUser   string
+
 	sendMu sync.Mutex
 	// limiter 是发消息节流器，x/time/rate 实现，默认每秒 1 条
 	limiter *rate.Limiter
@@ -116,7 +128,7 @@ type Store struct {
 	threadCount atomic.Int64
 
 	// photoMu 保护频道头像元数据缓存；Cover* 方法不额外走网络。
-	// 缓存没有过期时间：频道 pts 变化时由同步循环 InvalidateCover 失效
+	// 缓存没有过期时间：频道资料变更时由同步循环 InvalidateCover 失效
 	photoMu sync.Mutex
 	photo   *tg.Photo
 	photoAt time.Time
@@ -222,29 +234,45 @@ func (s *Store) resolve(ctx context.Context) (*tg.Channel, error) {
 // 输入：ctx
 // 输出：频道信息（含标题）
 // 预期：不持 s.mu 调用 RPC —— 出错时 retryingAPI 会调 dropChannel 加锁，
-// 持锁调用会自锁；成功后把 access_hash 写进本地缓存
+// 持锁调用会自锁；并发调用经 singleflight 合并为一次 RPC，首个调用方取消不连累搭便车请求
 func (s *Store) loadChannel(ctx context.Context) (*tg.Channel, error) {
-	res, err := s.api.ChannelsGetChannels(ctx, []tg.InputChannelClass{
-		&tg.InputChannel{ChannelID: s.channelID, AccessHash: 0},
-	})
-	if err != nil {
-		return nil, DescribeError(err)
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
-	for _, c := range channel.ChatsOf(res) {
-		if ch, ok := c.(*tg.Channel); ok {
-			s.mu.Lock()
-			s.channel = ch
-			cache := s.cache
-			s.mu.Unlock()
-			if cache != nil {
-				// 写缓存失败不影响本次调用：下次启动再付一次 RPC 而已
-				_ = cache.SaveAccessHash(context.WithoutCancel(ctx), s.channelID, ch.AccessHash)
-			}
-			return ch, nil
+	chRes := s.metaSF.DoChan("channel", func() (any, error) {
+		sfCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), singleflightTimeout)
+		defer cancel()
+		res, err := s.api.ChannelsGetChannels(sfCtx, []tg.InputChannelClass{
+			&tg.InputChannel{ChannelID: s.channelID, AccessHash: 0},
+		})
+		if err != nil {
+			return nil, DescribeError(err)
 		}
+		for _, c := range channel.ChatsOf(res) {
+			if ch, ok := c.(*tg.Channel); ok {
+				s.mu.Lock()
+				s.channel = ch
+				cache := s.cache
+				s.mu.Unlock()
+				if cache != nil {
+					// 写缓存失败不影响本次调用：下次启动再付一次 RPC 而已
+					_ = cache.SaveAccessHash(context.WithoutCancel(sfCtx), s.channelID, ch.AccessHash)
+				}
+				return ch, nil
+			}
+		}
+		// 频道不存在、或被删后重建了同 ID 之外的新频道时都会走到这里
+		return nil, fmt.Errorf("%s", i18n.T("err.channel_not_visible", s.channelID))
+	})
+	select {
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	case res := <-chRes:
+		if res.Err != nil {
+			return nil, res.Err
+		}
+		return res.Val.(*tg.Channel), nil
 	}
-	// 频道不存在、或被删后重建了同 ID 之外的新频道时都会走到这里
-	return nil, fmt.Errorf("%s", i18n.T("err.channel_not_visible", s.channelID))
 }
 
 // SetChannelCache 注入频道 access_hash 的本地缓存；nil 表示不缓存。

@@ -27,6 +27,11 @@ import (
 	"mytgfs/internal/upload"
 )
 
+// streamBlockMaxBytes 是媒体流（MarkStream）单块读取大小上限（2 MiB）。
+// 视频播放与拖动进度条通常只消费较小区间，限制单块上限可减少 seek 无效预拉取；
+// 普通顺序下载保持默认块大小（如 8 MiB）。
+const streamBlockMaxBytes int64 = 2 << 20
+
 type file struct {
 	d     *FileSystem
 	name  string
@@ -45,9 +50,10 @@ type file struct {
 	base int64
 	// sum 在写模式下累计内容 sha256，作为断点键与去重依据
 	sum hash.Hash
-	// stream 表示这次读取来自媒体播放：进度照记，但类型标成 stream，
-	// 前端操作队列据此过滤，不再显示成「下载」
+	// stream 表示这次读取来自媒体播放：进度标成 stream 且单块大小受 streamBlockMaxBytes 封顶
 	stream bool
+	// bypassCache 表示本次顺序下载读命中缓存直接用，未命中不回填 sharedCache，避免冲刷热点块
+	bypassCache bool
 	// tracked 表示该读句柄已在 d.trRefs 中登记过一次引用
 	tracked bool
 }
@@ -56,8 +62,28 @@ type file struct {
 //
 // 输入：无
 // 输出：无
-// 预期：只改进度条目的类型，不影响读取行为
+// 预期：进度类型标为 stream，且单块读取上限缩减至 streamBlockMaxBytes（不超过默认块大小）
 func (f *file) MarkStream() { f.stream = true }
+
+// BypassCache 标记本次读取不回填共享块缓存。
+//
+// 输入：无
+// 输出：无
+// 预期：读命中 sharedCache 时直接复用，未命中时直接读远端但不写入 sharedCache，
+// 避免大文件顺序下载把预览热点块冲刷出缓存
+func (f *file) BypassCache() { f.bypassCache = true }
+
+// blockSize 返回当前句柄的单块读取字节数。
+func (f *file) blockSize() int64 {
+	size := f.d.chunk.Load()
+	if size <= 0 {
+		size = 1 << 20
+	}
+	if f.stream && size > streamBlockMaxBytes {
+		return streamBlockMaxBytes
+	}
+	return size
+}
 
 // transferKind 返回本次读取对应的进度类型。
 func (f *file) transferKind() string {
@@ -326,13 +352,10 @@ func (f *file) Read(p []byte) (int, error) {
 //
 // 输入：off 文件内偏移
 // 输出：块数据、块起点偏移、error
-// 预期：块按 chunk 对齐且不超过文件尾；同一节点同一块只下载一次，
-// 这样每个 /api/file 窗口新开句柄也不会重复拉同一段
+// 预期：块按 blockSize 对齐且不超过文件尾；同一节点同一块只下载一次；
+// BypassCache 命中缓存时仍直接复用，未命中时不回填共享缓存
 func (f *file) blockAt(off int64) ([]byte, int64, error) {
-	size := f.d.chunk.Load()
-	if size <= 0 {
-		size = 1 << 20
-	}
+	size := f.blockSize()
 	blockIdx := off / size
 	base := blockIdx * size
 	want := f.node.Size - base
@@ -342,11 +365,18 @@ func (f *file) blockAt(off int64) ([]byte, int64, error) {
 	if want <= 0 {
 		return nil, base, io.EOF
 	}
-	key := blockKey{scope: f.d.cacheScope, id: f.node.ID, index: blockIdx, length: int(want)}
+	key := blockKey{scope: f.d.cacheScope, id: f.node.ID, offset: base, index: blockIdx, length: int(want)}
 	if data, ok := f.d.readCache().Get(key); ok && off < base+int64(len(data)) {
 		return data, base, nil
 	}
-	sfKey := fmt.Sprintf("%d:%d:%d:%d", key.scope, key.id, key.index, key.length)
+	if f.bypassCache {
+		data, err := f.readRange(base, int(want))
+		if err != nil {
+			return nil, 0, err
+		}
+		return data, base, nil
+	}
+	sfKey := fmt.Sprintf("%d:%d:%d:%d:%d", key.scope, key.id, key.offset, key.index, key.length)
 	v, err, _ := f.d.blockSF.Do(sfKey, func() (any, error) {
 		if data, ok := f.d.readCache().Get(key); ok && off < base+int64(len(data)) {
 			return data, nil
@@ -399,7 +429,7 @@ func (f *file) readRange(ofst int64, length int) ([]byte, error) {
 //
 // 输入：ctx 请求作用域；id 节点消息号；part 远端最新元数据
 // 输出：写回后的节点；error
-// 预期：只更新 document/access_hash/file_reference/size；
+// 预期：只更新 document/access_hash/file_reference/size（以及缺失的缩略图）；
 // 名字、父号、路径、时间、摘要以库里现有值为准（可能已被同步循环改过），
 // 否则打开句柄时的旧快照会把刚应用的改名覆盖回去
 func (d *FileSystem) applyRefreshed(ctx context.Context, id int, part *telegramstore.Part) (*index.Node, error) {
@@ -414,6 +444,9 @@ func (d *FileSystem) applyRefreshed(ctx context.Context, id int, part *telegrams
 	cur.AccessHash = part.AccessHash
 	cur.FileReference = part.FileReference
 	cur.Size = part.Size
+	if len(part.Thumb) > 0 && len(cur.Thumb) == 0 {
+		cur.Thumb = part.Thumb
+	}
 	if err := d.idx.PutNode(ctx, cur); err != nil {
 		return nil, err
 	}

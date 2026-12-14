@@ -179,7 +179,7 @@ func runWeb(args []string) {
 			return
 		}
 		syncInterval := trayapp.SyncInterval(cur.Mount.SyncSeconds)
-		syncOn := trayapp.SyncEnabled(cfgPath, cur.Mount.SyncOn())
+		syncOn := trayapp.SyncEnabledFrom(appRoot.Config)
 		differ := &tgsync.TelegramChannelDiffer{API: client.API(), ChannelID: wv.chatID}
 		vctx, vcancel := context.WithCancel(vsync)
 		done := make(chan struct{})

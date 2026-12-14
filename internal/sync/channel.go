@@ -32,12 +32,14 @@ const maxDiffRounds = 200
 
 // Difference 是一次频道差异的结果。
 type Difference struct {
-	Pts     int                            // 下一轮应使用的 pts
-	Final   bool                           // true 表示已追平，可停止
-	TooLong bool                           // true 表示差异过大（历史可能有缺口，需上层全量重建）
-	Changed []int                          // 新增或被编辑的消息 ID
-	Deleted []int                          // 被删除的消息 ID
-	Nodes   map[int]telegramstore.NodeInfo // 已随差异解析好的节点（可选，避免重复 RPC）
+	Pts         int                            // 下一轮应使用的 pts
+	Final       bool                           // true 表示已追平，可停止
+	TooLong     bool                           // true 表示差异过大（历史可能有缺口，需上层全量重建）
+	MetaChanged bool                           // true 表示频道头像/标题发生变更或差异截断，需失效元数据缓存
+	Timeout     int                            // 服务端建议的下次轮询间隔（秒，来自 ChannelDifferenceEmpty）
+	Changed     []int                          // 新增或被编辑的消息 ID
+	Deleted     []int                          // 被删除的消息 ID
+	Nodes       map[int]telegramstore.NodeInfo // 已随差异解析好的节点（可选，避免重复 RPC）
 }
 
 // ChannelDiffer 拉取频道差异，便于单元测试替身。
@@ -47,14 +49,16 @@ type ChannelDiffer interface {
 
 // ChannelSyncResult 汇总一次增量同步的效果。
 type ChannelSyncResult struct {
-	Pulled    int      // 应用成功的变更条数
-	Deleted   int      // 从索引移除的节点数
-	Pts       int      // 同步后的 pts
-	PtsMoved  bool     // 本轮 pts 有推进（含头像/权限等非文件更新），可据此失效派生缓存
-	Truncated bool     // 差异过大，建议上层全量重建
-	Rounds    int      // 差异调用轮数
-	Changed   []string // 新增/编辑的路径，供界面刷新
-	Removed   []string // 删除的路径，供界面刷新
+	Pulled      int      // 应用成功的变更条数
+	Deleted     int      // 从索引移除的节点数
+	Pts         int      // 同步后的 pts
+	PtsMoved    bool     // 本轮 pts 有推进（含头像/权限等非文件更新）
+	MetaChanged bool     // 本轮出现频道头像/标题变更或差异截断，可据此精确失效封面/标题缓存
+	Timeout     int      // 服务端建议的下次轮询间隔（秒，>0 时生效）
+	Truncated   bool     // 差异过大，建议上层全量重建
+	Rounds      int      // 差异调用轮数
+	Changed     []string // 新增/编辑的路径，供界面刷新
+	Removed     []string // 删除的路径，供界面刷新
 }
 
 // IsPtsInvalid 判断错误是否为本地 pts 失效。
@@ -136,6 +140,12 @@ func SyncChannel(ctx context.Context, idx *index.Index, d ChannelDiffer, st Node
 
 		if diff.TooLong {
 			res.Truncated = true
+		}
+		if diff.MetaChanged || diff.TooLong {
+			res.MetaChanged = true
+		}
+		if diff.Timeout > 0 {
+			res.Timeout = diff.Timeout
 		}
 		if diff.Pts > 0 {
 			pts = diff.Pts

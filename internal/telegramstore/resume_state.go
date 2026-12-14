@@ -122,6 +122,21 @@ func (s *Store) saveResume(key string, r *UploadResume, done map[int]bool) {
 	s.saveSizes[id] = len(done)
 }
 
+// hasSavedResume 判断本次上传期间是否已经为 key 落过断点盘。
+func (s *Store) hasSavedResume(key string) bool {
+	if s.resumeStore == nil || key == "" {
+		return false
+	}
+	s.saveMu.Lock()
+	defer s.saveMu.Unlock()
+	for id := range s.saveSizes {
+		if id.key == key {
+			return true
+		}
+	}
+	return false
+}
+
 // clearResume 删除断点。
 //
 // 输入：key 断点键

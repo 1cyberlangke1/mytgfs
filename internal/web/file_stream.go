@@ -195,7 +195,9 @@ func handleAPIFileWindow(api *filesAPI) http.HandlerFunc {
 		if r.Method == http.MethodHead {
 			return
 		}
-		written, copyErr := io.CopyN(w, f, n)
+		bp := getCopyBuf()
+		written, copyErr := io.CopyBuffer(w, io.LimitReader(f, n), *bp)
+		putCopyBuf(bp)
 		if copyErr != nil && written == 0 {
 			http.Error(w, i18n.T("err.http_bad_gateway"), http.StatusBadGateway)
 		}

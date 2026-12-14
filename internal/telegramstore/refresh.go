@@ -6,6 +6,7 @@ package telegramstore
 
 import (
 	"context"
+	"strconv"
 
 	"github.com/gotd/td/telegram/downloader"
 	"github.com/gotd/td/tg"
@@ -23,10 +24,29 @@ func IsFileReferenceError(err error) bool {
 // Refresh 按消息 ID 重新拉取 document 元数据。
 //
 // 输入：messageID 频道里的文件消息 ID
-// 输出：最新的 Part（含有效 file_reference）
-// 预期：消息不存在或不是 document 时返回错误，不修改任何本地状态
+// 输出：最新的 Part（含有效 file_reference 与 stripped 缩略图）
+// 预期：并发刷新同一消息经 singleflight 合并为一次 RPC；
+// 首个调用方取消不连累搭便车请求；消息不存在或不是 document 时返回错误
 func (s *Store) Refresh(ctx context.Context, messageID int) (*Part, error) {
-	return retryStale(s, func() (*Part, error) { return s.refresh(ctx, messageID) })
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	sfKey := "refresh:" + strconv.Itoa(messageID)
+	chRes := s.metaSF.DoChan(sfKey, func() (any, error) {
+		sfCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), singleflightTimeout)
+		defer cancel()
+		return retryStale(s, func() (*Part, error) { return s.refresh(sfCtx, messageID) })
+	})
+	select {
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	case res := <-chRes:
+		if res.Err != nil {
+			return nil, res.Err
+		}
+		p := *res.Val.(*Part)
+		return &p, nil
+	}
 }
 
 func (s *Store) refresh(ctx context.Context, messageID int) (*Part, error) {
@@ -56,6 +76,7 @@ func (s *Store) refresh(ctx context.Context, messageID int) (*Part, error) {
 			AccessHash:    doc.AccessHash,
 			FileReference: doc.FileReference,
 			Size:          doc.Size,
+			Thumb:         strippedOf(doc),
 		}, nil
 	}
 	return nil, ErrNoDocument

@@ -26,9 +26,9 @@ const driverName = "sqlite3"
 // dsnFor 把索引文件路径拼成 ncruces 认识的 DSN。
 //
 // 输入：索引文件的绝对路径（安卓沙盒路径是 POSIX 形式，不带盘符）
-// 输出："file:<path>?_pragma=..." 形式的 URI，含 WAL、忙等、同步、缓存、自动检查点参数
+// 输出："file:<path>?_pragma=..." 形式的 URI，含 WAL、忙等、同步、缓存、自动检查点与内存临时表参数
 // 预期：ncruces 只对 file: URI 解析查询参数；裸路径会把 ?_pragma=... 当成文件名的一部分，
 // 进而报 unable to open database file；参数与桌面 modernc 保持一致
 func dsnFor(path string) string {
-	return "file:" + path + "?_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)&_pragma=synchronous(NORMAL)&_pragma=cache_size(-2000)&_pragma=wal_autocheckpoint(500)"
+	return "file:" + path + "?_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)&_pragma=synchronous(NORMAL)&_pragma=cache_size(-2000)&_pragma=wal_autocheckpoint(500)&_pragma=temp_store(MEMORY)"
 }

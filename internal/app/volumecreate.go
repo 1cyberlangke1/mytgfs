@@ -59,7 +59,9 @@ func (a *App) CreateVolume(ctx context.Context, name, title, botUsername string)
 		return VolumeCreateResult{}, config.ErrVolumeExists
 	}
 	botName := strings.TrimPrefix(strings.TrimSpace(botUsername), "@")
-	if botName == "" {
+	if botName != "" {
+		a.RememberBotUsername(botName)
+	} else {
 		read, err := a.botUsername(ctx)
 		if err != nil {
 			return VolumeCreateResult{}, err
@@ -99,6 +101,8 @@ func (a *App) CreateVolume(ctx context.Context, name, title, botUsername string)
 		}
 		return VolumeCreateResult{}, authLostHint(err)
 	}
+	// 新建频道后清掉频道列表短缓存，下次打开选择弹窗能立刻看到新频道
+	a.InvalidateChannels()
 	if res.AvatarErr != nil {
 		logging.Warn("log.cover_set_failed", res.AvatarErr, res.Name)
 	}
@@ -124,20 +128,32 @@ func authLostHint(err error) error {
 	return err
 }
 
-// botUsername 用 bot 会话读取 bot 用户名。
+// botUsername 用 bot 会话读取 bot 用户名，优先复用已缓存值避免重复起 withBotAPI。
 //
 // 输入：ctx
 // 输出：不含 @ 的用户名；会话未登录或 bot 无用户名时返回 error
-// 预期：临时开一条 bot 连接，读完整即退出
+// 预期：命中缓存零连接开销；首次读取成功后写入内存缓存供后续建卷与补权复用
 func (a *App) botUsername(ctx context.Context) (string, error) {
-	var name string
-	err := a.withBotAPI(ctx, func(ctx context.Context, c *tgclient.Client) error {
-		n, uerr := auth.Username(ctx, c.Client)
-		name = n
-		return uerr
-	})
+	if cached := a.CachedBotUsername(); cached != "" {
+		return cached, nil
+	}
+	var (
+		name string
+		err  error
+	)
+	if a.fetchBotUser != nil {
+		name, err = a.fetchBotUser(ctx)
+	} else {
+		err = a.withBotAPI(ctx, func(ctx context.Context, c *tgclient.Client) error {
+			n, uerr := auth.Username(ctx, c.Client)
+			name = n
+			return uerr
+		})
+	}
 	if err != nil {
 		return "", err
 	}
-	return strings.TrimPrefix(name, "@"), nil
+	clean := strings.TrimPrefix(strings.TrimSpace(name), "@")
+	a.RememberBotUsername(clean)
+	return clean, nil
 }

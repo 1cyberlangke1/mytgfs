@@ -17,10 +17,10 @@ import (
 	"sync"
 	"time"
 
-	"mytgfs/internal/vfs"
-
 	"mytgfs/internal/i18n"
 	"mytgfs/internal/index"
+	"mytgfs/internal/queue"
+	"mytgfs/internal/vfs"
 )
 
 var (
@@ -36,6 +36,22 @@ type Entry struct {
 	Dir  bool      `json:"dir"`
 	Size int64     `json:"size"`
 	Mod  time.Time `json:"mod"`
+}
+
+// AllEntry 是整卷单次枚举返回的一条记录（带完整卷内路径）。
+type AllEntry struct {
+	Path string
+	Dir  bool
+	Size int64
+	Mod  time.Time
+}
+
+// AllLister 是 Files 的可选能力：单次查询返回整卷全部条目。
+//
+// Manager 实现了它；未实现的实现（或底层无索引时返回 errors.ErrUnsupported）
+// 由调用方平滑回落递归 List。
+type AllLister interface {
+	ListAll(ctx context.Context) ([]AllEntry, error)
 }
 
 // Files 是面板需要的文件管理能力。
@@ -66,6 +82,66 @@ type Manager struct {
 // 输出：*Manager
 // 预期：只做路径规范化与组合，不重复实现存储逻辑
 func New(fsys vfs.FS) *Manager { return &Manager{fs: fsys} }
+
+// ListAll 单次查询返回整卷全部条目（直走底层索引 ListPrefix("/")）。
+//
+// 输入：ctx
+// 输出：按路径升序的条目列表；底层无索引能力时返回 errors.ErrUnsupported
+// 预期：把多层目录的 O(N) 次 SQL 降为 1 次轻量查询
+func (m *Manager) ListAll(ctx context.Context) ([]AllEntry, error) {
+	var (
+		nodes []index.Node
+		err   error
+	)
+	switch f := m.fs.(type) {
+	case interface{ Index() *index.Index }:
+		idx := f.Index()
+		if idx == nil {
+			return nil, errors.ErrUnsupported
+		}
+		nodes, err = idx.ListPrefix(ctx, "/")
+	case interface {
+		ListPrefix(ctx context.Context, dir string) ([]index.Node, error)
+	}:
+		nodes, err = f.ListPrefix(ctx, "/")
+	default:
+		return nil, errors.ErrUnsupported
+	}
+	if err != nil {
+		return nil, err
+	}
+	out := make([]AllEntry, 0, len(nodes))
+	for _, n := range nodes {
+		if n.Path == "" || n.Path == "/" {
+			continue
+		}
+		out = append(out, AllEntry{
+			Path: n.Path,
+			Dir:  n.IsDir,
+			Size: n.Size,
+			Mod:  time.Unix(n.Mtime, 0),
+		})
+	}
+	return out, nil
+}
+
+// Transfers 返回底层文件系统内存中的活跃传输快照。
+func (m *Manager) Transfers() []vfs.Transfer {
+	if t, ok := m.fs.(interface{ Transfers() []vfs.Transfer }); ok {
+		return t.Transfers()
+	}
+	return nil
+}
+
+// QueueSnapshot 返回底层文件系统挂载的任务队列快照。
+func (m *Manager) QueueSnapshot() []queue.Item {
+	if q, ok := m.fs.(interface{ Queue() *queue.Queue }); ok {
+		if qu := q.Queue(); qu != nil {
+			return qu.Snapshot()
+		}
+	}
+	return nil
+}
 
 // List 列出一个目录。
 //

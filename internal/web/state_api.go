@@ -1,12 +1,15 @@
 package web
 
-// 状态快照与同步接口：/api/state、/api/sync。
+// 状态快照与同步接口：/api/state、/api/progress、/api/sync。
 
 import (
 	"net/http"
+	"strings"
 	"sync"
 
 	"mytgfs/internal/i18n"
+	"mytgfs/internal/queue"
+	"mytgfs/internal/vfs"
 )
 
 // volumeState 是面板展示一卷所需的最小信息。
@@ -90,6 +93,48 @@ func handleAPIState(api *filesAPI, opts Options) http.HandlerFunc {
 			}
 		}
 		replyJSON(w, http.StatusOK, resp)
+	}
+}
+
+// handleAPIProgress 返回轻量内存传输进度：仅包含 transfers、queue 与 downloadTasks。
+//
+// 输入：GET /api/progress
+// 输出：JSON {"transfers","queue","downloadTasks"}
+// 预期：不调 os.ReadDir 扫下载目录，不查卷 stats/CoverVersion/Title，适合高频进度刷新
+func handleAPIProgress(api *filesAPI, dl *downloadStore) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet {
+			replyJSONError(w, http.StatusMethodNotAllowed, i18n.T("err.web_method"))
+			return
+		}
+		transfers := make([]vfs.Transfer, 0)
+		queued := make([]queue.Item, 0)
+		if api != nil && api.volumes != nil {
+			for _, vol := range api.volumes() {
+				m, ok := api.lookup(vol)
+				if !ok {
+					continue
+				}
+				if ts, ok := m.(interface{ Transfers() []vfs.Transfer }); ok {
+					prefix := vol + ":"
+					for _, t := range ts.Transfers() {
+						if !strings.HasPrefix(t.Path, prefix) {
+							t.Path = prefix + t.Path
+						}
+						transfers = append(transfers, t)
+					}
+				}
+				if qs, ok := m.(interface{ QueueSnapshot() []queue.Item }); ok {
+					queued = append(queued, qs.QueueSnapshot()...)
+				}
+			}
+		}
+		tasks := dl.Tasks()
+		replyJSON(w, http.StatusOK, map[string]any{
+			"transfers":     transfers,
+			"queue":         queued,
+			"downloadTasks": tasks,
+		})
 	}
 }
 
