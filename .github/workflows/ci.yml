@@ -82,10 +82,10 @@ jobs:
         with:
           name: web-dist
           path: internal/web/dist
-      # setup-go 自带缓存的键含 go.sum 哈希：go.sum 一变就整体失效，
-      # macOS 上 wails 的 cgo 全量重编要 6 分钟。这里改成显式缓存 + restore-keys：
-      # 精确键没命中时仍能复用一个老快照。Go 的编译缓存是内容寻址的，
-      # 混进旧条目只会被忽略，不会污染新构建。
+      # 显式关闭 setup-go 内置缓存，改为拆层缓存：
+      # 1) GOMODCACHE 全平台按 go.sum 精确缓存，并可被 security / android / release 直接复用；
+      # 2) GOCACHE 仅在 Linux/macOS 缓存（这两平台涉及 cgo，重编昂贵）；
+      #    Windows 纯 Go 编译很快，跳过 GOCACHE 避免 NTFS 解压数万小文件耗时 60s+。
       - uses: actions/setup-go@v7
         with:
           go-version-file: go.mod
@@ -97,15 +97,21 @@ jobs:
           echo "mod=$(go env GOMODCACHE)" >> "$GITHUB_OUTPUT"
           echo "build=$(go env GOCACHE)" >> "$GITHUB_OUTPUT"
           echo "bin=$(go env GOPATH)/bin" >> "$GITHUB_OUTPUT"
-      - name: 恢复 Go 模块与编译缓存
+      - name: 恢复 Go 模块缓存
         uses: actions/cache@v6
         with:
-          path: |
-            ${{ steps.goenv.outputs.mod }}
-            ${{ steps.goenv.outputs.build }}
-          key: go-${{ runner.os }}-${{ hashFiles('go.sum') }}
+          path: ${{ steps.goenv.outputs.mod }}
+          key: go-mod-${{ runner.os }}-${{ hashFiles('go.sum') }}
           restore-keys: |
-            go-${{ runner.os }}-
+            go-mod-${{ runner.os }}-
+      - name: 恢复 Go 编译缓存
+        if: runner.os != 'Windows'
+        uses: actions/cache@v6
+        with:
+          path: ${{ steps.goenv.outputs.build }}
+          key: go-build-${{ runner.os }}-${{ hashFiles('go.sum') }}
+          restore-keys: |
+            go-build-${{ runner.os }}-
       # Wails v3 的 Linux 桌面壳走 cgo + GTK4/WebKitGTK 6.0，缺开发包会导致 pkg-config 失败。
       # 不用 cache-apt-pkgs-action：它恢复缓存时只解 tar 不执行安装，
       # 于是步骤显示成功、构建却报 cannot find -lgtk-4（wails 官方也换回了 apt-get）。
@@ -167,7 +173,7 @@ jobs:
           fi
           out=$(deadcode -test ./...)
           if [ -n "$out" ]; then
-            echo "❌ 发现不可达死代码："
+            echo "发现不可达死代码："
             echo "$out"
             exit 1
           fi
@@ -190,14 +196,35 @@ jobs:
           exe=build/mytgfs-e2e
           if [ "$RUNNER_OS" = "Windows" ]; then exe=$exe.exe; fi
           go build -tags e2e -o "$exe" ./cmd/mytgfs
-      - name: 网页版键盘 e2e
-        run: node web/scripts/e2e-keyboard.mjs --target=web
       - name: 构建桌面壳 e2e 二进制
         if: runner.os == 'Windows'
         run: go build -tags e2e -ldflags "-H=windowsgui" -o build/mytgfs-tray-e2e.exe ./cmd/mytray
-      - name: 桌面壳键盘 e2e
+      - name: 网页版键盘 e2e
+        if: runner.os != 'Windows'
+        run: node web/scripts/e2e-keyboard.mjs --target=web
+      # Windows 上两路 e2e 分别使用独立临时目录、独立二进制和独立浏览器引擎（Chrome vs WebView2），
+      # 分配不同调试端口（9339/9340 与 9349）后可安全并行执行，缩短 Windows 端总耗时。
+      - name: 并行运行网页版与桌面壳键盘 e2e
         if: runner.os == 'Windows'
-        run: node web/scripts/e2e-keyboard.mjs --target=shell
+        shell: bash
+        run: |
+          set -uo pipefail
+          web_log=$(mktemp)
+          shell_log=$(mktemp)
+          MYTGFS_E2E_PORT=9339 node web/scripts/e2e-keyboard.mjs --target=web >"$web_log" 2>&1 &
+          pid_web=$!
+          MYTGFS_E2E_PORT=9349 node web/scripts/e2e-keyboard.mjs --target=shell >"$shell_log" 2>&1 &
+          pid_shell=$!
+          wait "$pid_web"; rc_web=$?
+          wait "$pid_shell"; rc_shell=$?
+          echo "=== 网页版键盘 e2e (exit=$rc_web) ==="
+          cat "$web_log"
+          echo "=== 桌面壳键盘 e2e (exit=$rc_shell) ==="
+          cat "$shell_log"
+          rm -f "$web_log" "$shell_log"
+          if [ "$rc_web" -ne 0 ] || [ "$rc_shell" -ne 0 ]; then
+            exit 1
+          fi
       - name: 覆盖率摘要
         if: runner.os == 'Linux'
         run: go tool cover -func=coverage.out | tail -n 1
@@ -252,15 +279,20 @@ jobs:
         run: |
           echo "mod=$(go env GOMODCACHE)" >> "$GITHUB_OUTPUT"
           echo "build=$(go env GOCACHE)" >> "$GITHUB_OUTPUT"
-      - name: 恢复 Go 模块与编译缓存
+      - name: 恢复 Go 模块缓存
         uses: actions/cache@v6
         with:
-          path: |
-            ${{ steps.goenv.outputs.mod }}
-            ${{ steps.goenv.outputs.build }}
-          key: go-android-${{ runner.os }}-${{ hashFiles('go.sum') }}
+          path: ${{ steps.goenv.outputs.mod }}
+          key: go-mod-${{ runner.os }}-${{ hashFiles('go.sum') }}
           restore-keys: |
-            go-android-${{ runner.os }}-
+            go-mod-${{ runner.os }}-
+      - name: 恢复 Go 安卓编译缓存
+        uses: actions/cache@v6
+        with:
+          path: ${{ steps.goenv.outputs.build }}
+          key: go-android-build-${{ runner.os }}-${{ hashFiles('go.sum') }}
+          restore-keys: |
+            go-android-build-${{ runner.os }}-
       # Gradle 依赖与守护进程跨运行复用（Release 的 android job 用的是同一个 action）
       - uses: gradle/actions/setup-gradle@v4
       - name: 下载前端产物
@@ -268,20 +300,44 @@ jobs:
         with:
           name: web-dist
           path: internal/web/dist
-      # runner 预装的 NDK 版本不确定；build-android.ps1 取 ndk 目录下最大的版本，
-      # 这里显式装一个，避免拿到过旧版本。NDK 解压后有 2 GB 多，命中缓存就跳过下载
+      # 优先复用 ubuntu-24.04 镜像预装的 Android NDK，避免每次下载/解压 2 GB 缓存；
+      # 仅在预装缺失时再走缓存或 sdkmanager 安装。
+      - name: 检测预装 Android NDK
+        id: preinstalled-ndk
+        run: |
+          set -euo pipefail
+          target_cc="toolchains/llvm/prebuilt/linux-x86_64/bin/x86_64-linux-android21-clang"
+          found=""
+          for cand in "${ANDROID_NDK_LATEST_HOME:-}" "${ANDROID_NDK_HOME:-}" $(ls -d "${ANDROID_HOME}/ndk/"* 2>/dev/null | sort -Vr || true); do
+            if [ -n "$cand" ] && [ -x "$cand/$target_cc" ]; then
+              found="$cand"
+              break
+            fi
+          done
+          if [ -n "$found" ]; then
+            echo "复用预装 Android NDK: $found"
+            echo "ANDROID_NDK_HOME=$found" >> "$GITHUB_ENV"
+            echo "found=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "未检测到可用预装 NDK，将回退缓存或 sdkmanager 安装"
+            echo "found=false" >> "$GITHUB_OUTPUT"
+          fi
       - name: 恢复 Android NDK
+        if: steps.preinstalled-ndk.outputs.found != 'true'
         id: ndk
         uses: actions/cache@v6
         with:
           path: ${{ env.ANDROID_HOME }}/ndk/28.2.13676358
           key: ndk-28.2.13676358-${{ runner.os }}
       - name: 安装 Android NDK
-        if: steps.ndk.outputs.cache-hit != 'true'
+        if: steps.preinstalled-ndk.outputs.found != 'true' && steps.ndk.outputs.cache-hit != 'true'
         run: |
           sdkmanager="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
           yes | "$sdkmanager" --licenses > /dev/null
           "$sdkmanager" "ndk;28.2.13676358"
+      - name: 导出回退 NDK 路径
+        if: steps.preinstalled-ndk.outputs.found != 'true'
+        run: echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/28.2.13676358" >> "$GITHUB_ENV"
       # 模拟器系统镜像有 GB 级，按 API + 架构做 key 缓存，命中就不用重新下载
       - name: 恢复 Android 系统镜像
         uses: actions/cache@v6
@@ -295,22 +351,93 @@ jobs:
             sudo tee /etc/udev/rules.d/99-kvm4all.rules
           sudo udevadm control --reload-rules
           sudo udevadm trigger --name-match=kvm
-      - name: 构建安卓 e2e 包
-        run: pwsh -NoProfile -File build-android.ps1 -Abi x86_64 -E2E -SkipWebBuild
-      # lintVital 只在 release 构建里跑，debug 包（e2e 用）不触发，所以单独跑一次
-      # release 的 lint 当质量门：error 级问题直接失败，warning 不拦。
-      - name: 安卓 lint（release）
-        run: sh build/android/gradlew -p build/android lintRelease --build-cache
+      # 在编译 libwails.so 与 Gradle 打包/lint 之前后台拉起 AVD 模拟器，
+      # 让约 80s 的模拟器冷启动与构建完全重叠。
+      - name: 后台启动安卓模拟器（与构建重叠）
+        run: |
+          set -euo pipefail
+          sdkmanager="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          avdmanager="$ANDROID_HOME/cmdline-tools/latest/bin/avdmanager"
+          emulator_bin="$ANDROID_HOME/emulator/emulator"
+          adb_bin="$ANDROID_HOME/platform-tools/adb"
+          sysimg_dir="$ANDROID_HOME/system-images/android-35/google_apis/x86_64"
+          if [ ! -d "$sysimg_dir" ] || [ ! -x "$emulator_bin" ]; then
+            yes | "$sdkmanager" --licenses > /dev/null
+            [ -x "$emulator_bin" ] || "$sdkmanager" "emulator"
+            [ -d "$sysimg_dir" ] || "$sdkmanager" "system-images;android-35;google_apis;x86_64"
+          fi
+          "$adb_bin" start-server
+          echo "no" | "$avdmanager" create avd --force -n test_avd \
+            -k "system-images;android-35;google_apis;x86_64" \
+            -d pixel_6
+          nohup "$emulator_bin" -avd test_avd \
+            -no-window -no-audio -no-boot-anim -no-snapshot \
+            -gpu swiftshader_indirect -cores 2 -memory 2048 \
+            > /tmp/emulator.log 2>&1 < /dev/null &
+          emu_pid=$!
+          echo "$emu_pid" > /tmp/emulator.pid
+          sleep 2
+          if ! kill -0 "$emu_pid" 2>/dev/null; then
+            echo "模拟器启动失败，日志如下：" >&2
+            cat /tmp/emulator.log >&2 || true
+            exit 1
+          fi
+      # 先编 libwails.so，再通过单次 Gradle 调用合并 assembleDebug 与 lintRelease，
+      # 避免两次 Gradle 启动与重复配置开销；lintRelease 仍作为 error 级质量门执行。
+      - name: 构建安卓 e2e 包并执行 release lint
+        run: |
+          set -euo pipefail
+          pwsh -NoProfile -File build-android.ps1 -Abi x86_64 -E2E -SkipWebBuild -NoGradle
+          ver=$(git describe --tags --always 2>/dev/null || echo dev)
+          ver="${ver#v}"
+          sh build/android/gradlew -p build/android assembleDebug lintRelease --build-cache "-PappVersion=$ver"
+          cp -f build/android/app/build/outputs/apk/debug/app-debug.apk build/mytgfs-e2e-android.apk
       - name: 模拟器里跑键盘 e2e
-        uses: reactivecircus/android-emulator-runner@v2
-        with:
-          api-level: 35
-          target: google_apis
-          arch: x86_64
-          profile: pixel_6
-          disable-animations: true
-          emulator-options: -no-window -no-audio -no-boot-anim -no-snapshot-save -gpu swiftshader_indirect
-          script: node web/scripts/e2e-keyboard.mjs --target=android
+        run: |
+          set -euo pipefail
+          adb_bin="$ANDROID_HOME/platform-tools/adb"
+          emu_pid=$(cat /tmp/emulator.pid)
+          deadline=$((SECONDS + 240))
+          while true; do
+            if ! kill -0 "$emu_pid" 2>/dev/null; then
+              echo "模拟器进程异常退出，日志如下：" >&2
+              tail -n 200 /tmp/emulator.log >&2 || true
+              exit 1
+            fi
+            if [ "$("$adb_bin" get-state 2>/dev/null | tr -d '\r')" = "device" ] &&
+               [ "$("$adb_bin" shell getprop sys.boot_completed 2>/dev/null | tr -d '\r')" = "1" ]; then
+              break
+            fi
+            if [ "$SECONDS" -ge "$deadline" ]; then
+              echo "等待模拟器启动超时，日志如下：" >&2
+              tail -n 200 /tmp/emulator.log >&2 || true
+              exit 1
+            fi
+            sleep 2
+          done
+          "$adb_bin" shell settings put global window_animation_scale 0.0
+          "$adb_bin" shell settings put global transition_animation_scale 0.0
+          "$adb_bin" shell settings put global animator_duration_scale 0.0
+          node web/scripts/e2e-keyboard.mjs --target=android
+      - name: 清理安卓模拟器并保留失败日志
+        if: always()
+        run: |
+          adb_bin="$ANDROID_HOME/platform-tools/adb"
+          if [ "${{ job.status }}" != "success" ]; then
+            echo "=== 模拟器日志尾部 ==="
+            tail -n 200 /tmp/emulator.log 2>/dev/null || true
+            echo "=== logcat 尾部 ==="
+            "$adb_bin" logcat -d -t 100 2>/dev/null || true
+          fi
+          "$adb_bin" emu kill 2>/dev/null || true
+          if [ -f /tmp/emulator.pid ]; then
+            emu_pid=$(cat /tmp/emulator.pid)
+            for _ in $(seq 1 10); do
+              kill -0 "$emu_pid" 2>/dev/null || break
+              sleep 1
+            done
+            kill -9 "$emu_pid" 2>/dev/null || true
+          fi
       - name: 确保 Go 缓存目录可读
         if: always()
         run: |
@@ -324,20 +451,32 @@ jobs:
   security:
     runs-on: windows-latest
     timeout-minutes: 15
+    env:
+      GOFLAGS: -modcacherw
     steps:
       - uses: actions/checkout@v7
+      # 关闭 setup-go 默认缓存（会在 Windows 解压庞大的 GOCACHE），改为仅缓存 GOMODCACHE，
+      # 并与 build (windows-latest) 共享同一个缓存键。
       - uses: actions/setup-go@v7
         with:
           go-version-file: go.mod
-          cache: true
+          cache: false
       # 不固定 govulncheck 版本（要能发现新公布的漏洞），改成按自然周缓存已编译好的
       # 二进制：同一周内复用省掉约 20 秒编译，跨周自动重新装一次最新的
-      - name: 解析 Go bin 目录与本周缓存键
+      - name: 解析 Go 缓存目录与本周缓存键
         id: vuln
         shell: bash
         run: |
+          echo "mod=$(go env GOMODCACHE)" >> "$GITHUB_OUTPUT"
           echo "bin=$(go env GOPATH)/bin" >> "$GITHUB_OUTPUT"
           echo "week=$(date -u +%Y-%V)" >> "$GITHUB_OUTPUT"
+      - name: 恢复 Go 模块缓存
+        uses: actions/cache@v6
+        with:
+          path: ${{ steps.vuln.outputs.mod }}
+          key: go-mod-${{ runner.os }}-${{ hashFiles('go.sum') }}
+          restore-keys: |
+            go-mod-${{ runner.os }}-
       - name: 恢复 govulncheck
         id: vuln-cache
         uses: actions/cache@v6

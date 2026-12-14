@@ -104,8 +104,8 @@ jobs:
         with:
           name: web-dist
           path: internal/web/dist
-      # 与 ci.yml 一致：显式缓存 + restore-keys，go.sum 变动时也能复用老快照，
-      # 免得 macOS 上 wails 的 cgo 全量重编
+      # 与 ci.yml 对齐：拆分 GOMODCACHE 与 GOCACHE，直接命中 CI 缓存；
+      # Windows 纯 Go 编译快，跳过 GOCACHE 避免 NTFS 解压海量小文件。
       - uses: actions/setup-go@v7
         with:
           go-version-file: go.mod
@@ -116,15 +116,21 @@ jobs:
         run: |
           echo "mod=$(go env GOMODCACHE)" >> "$GITHUB_OUTPUT"
           echo "build=$(go env GOCACHE)" >> "$GITHUB_OUTPUT"
-      - name: 恢复 Go 模块与编译缓存
+      - name: 恢复 Go 模块缓存
         uses: actions/cache@v6
         with:
-          path: |
-            ${{ steps.goenv.outputs.mod }}
-            ${{ steps.goenv.outputs.build }}
-          key: go-${{ runner.os }}-${{ hashFiles('go.sum') }}
+          path: ${{ steps.goenv.outputs.mod }}
+          key: go-mod-${{ runner.os }}-${{ hashFiles('go.sum') }}
           restore-keys: |
-            go-${{ runner.os }}-
+            go-mod-${{ runner.os }}-
+      - name: 恢复 Go 编译缓存
+        if: runner.os != 'Windows'
+        uses: actions/cache@v6
+        with:
+          path: ${{ steps.goenv.outputs.build }}
+          key: go-build-${{ runner.os }}-${{ hashFiles('go.sum') }}
+          restore-keys: |
+            go-build-${{ runner.os }}-
       # Wails v3 桌面壳在 Linux 走 cgo + GTK4/WebKitGTK 6.0，缺开发包会导致 pkg-config 失败
       # 与 ci.yml 一致：缓存 deb 文件，安装交给 apt-get 真正执行
       - name: 恢复 apt 下载缓存
@@ -229,15 +235,20 @@ jobs:
         run: |
           echo "mod=$(go env GOMODCACHE)" >> "$GITHUB_OUTPUT"
           echo "build=$(go env GOCACHE)" >> "$GITHUB_OUTPUT"
-      - name: 恢复 Go 模块与编译缓存
+      - name: 恢复 Go 模块缓存
         uses: actions/cache@v6
         with:
-          path: |
-            ${{ steps.goenv.outputs.mod }}
-            ${{ steps.goenv.outputs.build }}
-          key: go-android-${{ runner.os }}-${{ hashFiles('go.sum') }}
+          path: ${{ steps.goenv.outputs.mod }}
+          key: go-mod-${{ runner.os }}-${{ hashFiles('go.sum') }}
           restore-keys: |
-            go-android-${{ runner.os }}-
+            go-mod-${{ runner.os }}-
+      - name: 恢复 Go 安卓编译缓存
+        uses: actions/cache@v6
+        with:
+          path: ${{ steps.goenv.outputs.build }}
+          key: go-android-build-${{ runner.os }}-${{ hashFiles('go.sum') }}
+          restore-keys: |
+            go-android-build-${{ runner.os }}-
       - uses: gradle/actions/setup-gradle@v4
       # 前端直接用 CI 那次的产物，不再 npm ci + vite build
       - name: 下载前端产物
@@ -255,19 +266,44 @@ jobs:
           fi
           rm -rf internal/web/dist
           gh run download "$run_id" --repo "$REPO" -n web-dist -D internal/web/dist
-      # NDK 解压后有 2 GB 多，命中缓存就跳过下载安装
+      # 优先复用 ubuntu-24.04 镜像预装的 Android NDK，避免每次下载/解压 2 GB 缓存；
+      # 仅在预装缺失时再走缓存或 sdkmanager 安装。
+      - name: 检测预装 Android NDK
+        id: preinstalled-ndk
+        run: |
+          set -euo pipefail
+          target_cc="toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android21-clang"
+          found=""
+          for cand in "${ANDROID_NDK_LATEST_HOME:-}" "${ANDROID_NDK_HOME:-}" $(ls -d "${ANDROID_HOME}/ndk/"* 2>/dev/null | sort -Vr || true); do
+            if [ -n "$cand" ] && [ -x "$cand/$target_cc" ]; then
+              found="$cand"
+              break
+            fi
+          done
+          if [ -n "$found" ]; then
+            echo "复用预装 Android NDK: $found"
+            echo "ANDROID_NDK_HOME=$found" >> "$GITHUB_ENV"
+            echo "found=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "未检测到可用预装 NDK，将回退缓存或 sdkmanager 安装"
+            echo "found=false" >> "$GITHUB_OUTPUT"
+          fi
       - name: 恢复 Android NDK
+        if: steps.preinstalled-ndk.outputs.found != 'true'
         id: ndk
         uses: actions/cache@v6
         with:
           path: ${{ env.ANDROID_HOME }}/ndk/28.2.13676358
           key: ndk-28.2.13676358-${{ runner.os }}
       - name: 安装 Android NDK
-        if: steps.ndk.outputs.cache-hit != 'true'
+        if: steps.preinstalled-ndk.outputs.found != 'true' && steps.ndk.outputs.cache-hit != 'true'
         run: |
           sdkmanager="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
           yes | "$sdkmanager" --licenses > /dev/null
           "$sdkmanager" "ndk;28.2.13676358"
+      - name: 导出回退 NDK 路径
+        if: steps.preinstalled-ndk.outputs.found != 'true'
+        run: echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/28.2.13676358" >> "$GITHUB_ENV"
       - name: 还原签名密钥
         env:
           KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
