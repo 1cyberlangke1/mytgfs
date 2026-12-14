@@ -3,10 +3,12 @@ package web
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"sync"
@@ -96,11 +98,13 @@ func TestAdoptAndBodyFromSrcSecurityAndFDClose(t *testing.T) {
 	// 纯 HTTP 监听模式（allowHostPaths=false）禁止接管 tmpDir 之外的宿主路径
 	api := newUploadAPIWithMode(func(string) (fm.Files, bool) { return f, true }, tmpDir, false)
 	rec := httptest.NewRecorder()
-	body := `{"vol":"v","dir":"/","name":"secret.txt","path":` + `"` + filepath.ToSlash(outsideFile) + `"` + `}`
-	if os.PathSeparator == '\\' {
-		body = `{"vol":"v","dir":"/","name":"secret.txt","path":` + `"` + outsideFile + `"` + `}`
+	body, err := json.Marshal(map[string]string{
+		"vol": "v", "dir": "/", "name": "secret.txt", "path": outsideFile,
+	})
+	if err != nil {
+		t.Fatal(err)
 	}
-	api.handleAdopt(rec, httptest.NewRequest(http.MethodPost, "/api/upload/adopt", bytes.NewBufferString(body)))
+	api.handleAdopt(rec, httptest.NewRequest(http.MethodPost, "/api/upload/adopt", bytes.NewReader(body)))
 	if rec.Code != http.StatusBadRequest {
 		t.Fatalf("HTTP mode adopt outside path status = %d, want 400", rec.Code)
 	}
@@ -113,7 +117,7 @@ func TestAdoptAndBodyFromSrcSecurityAndFDClose(t *testing.T) {
 	if err := os.WriteFile(srcFile, []byte{0xFF, 0xD8, 0xFF, 0xE0}, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	req := httptest.NewRequest(http.MethodPost, "/api/cover?src="+srcFile, nil)
+	req := httptest.NewRequest(http.MethodPost, "/api/cover?src="+url.QueryEscape(srcFile), nil)
 	closeFn := bodyFromSrc(req)
 	buf := make([]byte, 4)
 	if _, err := io.ReadFull(req.Body, buf); err != nil {

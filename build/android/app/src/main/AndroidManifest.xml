@@ -4,8 +4,17 @@
 
     <!-- Internet permission for WebView -->
     <uses-permission android:name="android.permission.INTERNET" />
+    <uses-permission android:name="android.permission.VIBRATE" />
     <!-- Observe network connectivity / type for android:NetworkChanged events -->
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+    <uses-permission android:name="android.permission.USE_BIOMETRIC" />
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION" />
+    <uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION" />
+    <uses-permission android:name="android.permission.CAMERA" />
+    <!-- 只声明 CAMERA 权限而不声明 uses-feature 时，ChromeOS 等设备会认为
+         应用必须有摄像头而把它们过滤掉；required=false 表示可选硬件 -->
+    <uses-feature android:name="android.hardware.camera" android:required="false" />
 
     <queries>
         <intent>

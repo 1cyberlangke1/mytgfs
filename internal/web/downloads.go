@@ -643,6 +643,11 @@ func (d *downloadStore) Open() error {
 // 输出：完整路径；已存在时在扩展名前插入 " (n)"
 // 预期：保留扩展名，重名后缀从 1 递增，不覆盖已有文件
 func (d *downloadStore) uniquePath(dir, name string) (string, error) {
+	if st, err := os.Stat(dir); err != nil {
+		return "", err
+	} else if !st.IsDir() {
+		return "", errors.New("download dir is not a directory")
+	}
 	target := filepath.Join(dir, name)
 	if _, err := os.Stat(target); err != nil {
 		if errors.Is(err, os.ErrNotExist) {
