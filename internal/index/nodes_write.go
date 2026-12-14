@@ -9,7 +9,12 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+	"unicode/utf8"
 )
+
+type rowQuerier interface {
+	QueryRowContext(context.Context, string, ...any) *sql.Row
+}
 
 // PutNode 写入或覆盖一个节点。
 //
@@ -73,9 +78,7 @@ func (i *Index) derivePath(ctx context.Context, parentID int, name string) (stri
 	return derivePathFrom(ctx, i.db, parentID, name)
 }
 
-func derivePathFrom(ctx context.Context, q interface {
-	QueryRowContext(context.Context, string, ...any) *sql.Row
-}, parentID int, name string) (string, error) {
+func derivePathFrom(ctx context.Context, q rowQuerier, parentID int, name string) (string, error) {
 	if parentID == 0 {
 		return "/" + name, nil
 	}
@@ -95,39 +98,48 @@ func derivePathFrom(ctx context.Context, q interface {
 // 输入：id 节点消息号；newParent 新父目录消息号（0 表示卷根）；newName 新名字
 // 输出：旧路径、新路径、error
 // 预期：
-//   - 子树路径用一次前缀替换更新，与文件数量无关
+//   - 全部校验与更新在单个事务内完成，消除并发 TOCTOU
+//   - 子树路径用按 rune 计数的一次前缀替换更新，兼容中文与非 ASCII 目录名
 //   - 目录不能移进自己的子树；兄弟目录已有同名节点时报错
 func (i *Index) MoveNode(ctx context.Context, id, newParent int, newName string) (string, string, error) {
-	n, ok, err := i.NodeByID(ctx, id)
-	if err != nil {
-		return "", "", err
-	}
-	if !ok {
+	if id <= 0 {
 		return "", "", fmt.Errorf("index: node %d not found", id)
 	}
 	if newParent == id {
 		return "", "", errors.New("index: cannot move node into itself")
 	}
-	if n.IsDir {
-		inside, err := i.IsDescendant(ctx, id, newParent)
+	var oldPath, newPath string
+	err := i.tx(ctx, func(tx *sql.Tx) error {
+		n, err := scanNode(tx.QueryRowContext(ctx, `SELECT `+nodeColumns+` FROM nodes WHERE id = ?`, id))
+		if errors.Is(err, sql.ErrNoRows) {
+			return fmt.Errorf("index: node %d not found", id)
+		}
 		if err != nil {
-			return "", "", err
+			return err
 		}
-		if inside {
-			return "", "", errors.New("index: cannot move directory into its subtree")
+		if n.IsDir {
+			inside, err := isDescendantFrom(ctx, tx, id, newParent)
+			if err != nil {
+				return err
+			}
+			if inside {
+				return errors.New("index: cannot move directory into its subtree")
+			}
 		}
-	}
-	if existing, busy, err := i.Child(ctx, newParent, newName); err != nil {
-		return "", "", err
-	} else if busy && existing.ID != id {
-		return "", "", fmt.Errorf("index: name %q already exists", newName)
-	}
-	newPath, err := i.derivePath(ctx, newParent, newName)
-	if err != nil {
-		return "", "", err
-	}
-	oldPath := n.Path
-	err = i.tx(ctx, func(tx *sql.Tx) error {
+		var existingID int
+		err = tx.QueryRowContext(ctx, `SELECT id FROM nodes WHERE parent_id = ? AND name = ?`, newParent, newName).Scan(&existingID)
+		if err == nil && existingID != id {
+			return fmt.Errorf("index: name %q already exists", newName)
+		}
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return err
+		}
+		derived, err := derivePathFrom(ctx, tx, newParent, newName)
+		if err != nil {
+			return err
+		}
+		oldPath = n.Path
+		newPath = derived
 		if _, err := tx.ExecContext(ctx,
 			`UPDATE nodes SET parent_id = ?, name = ?, path = ? WHERE id = ?`,
 			newParent, newName, newPath, id); err != nil {
@@ -137,9 +149,9 @@ func (i *Index) MoveNode(ctx context.Context, id, newParent int, newName string)
 			return nil
 		}
 		lo, hi := pathPrefixRange(oldPath + "/")
-		_, err := tx.ExecContext(ctx,
+		_, err = tx.ExecContext(ctx,
 			`UPDATE nodes SET path = ? || substr(path, ?) WHERE path >= ? AND path < ?`,
-			newPath, len(oldPath)+1, lo, hi)
+			newPath, utf8.RuneCountInString(oldPath)+1, lo, hi)
 		return err
 	})
 	if err != nil {
@@ -154,6 +166,10 @@ func (i *Index) MoveNode(ctx context.Context, id, newParent int, newName string)
 // 输出：true 表示 id 是 ancestorID 自己或其后代；error
 // 预期：沿 parent_id 上溯（仅查标量 parent_id，不读 BLOB），带 visited 防成环；上溯到卷根即停止
 func (i *Index) IsDescendant(ctx context.Context, ancestorID, id int) (bool, error) {
+	return isDescendantFrom(ctx, i.db, ancestorID, id)
+}
+
+func isDescendantFrom(ctx context.Context, q rowQuerier, ancestorID, id int) (bool, error) {
 	if ancestorID <= 0 {
 		return true, nil
 	}
@@ -168,7 +184,7 @@ func (i *Index) IsDescendant(ctx context.Context, ancestorID, id int) (bool, err
 		}
 		seen[cur] = true
 		var parentID int
-		err := i.db.QueryRowContext(ctx, `SELECT parent_id FROM nodes WHERE id = ?`, cur).Scan(&parentID)
+		err := q.QueryRowContext(ctx, `SELECT parent_id FROM nodes WHERE id = ?`, cur).Scan(&parentID)
 		if errors.Is(err, sql.ErrNoRows) {
 			return false, nil
 		}
@@ -234,14 +250,19 @@ func deleteIDsTx(ctx context.Context, tx *sql.Tx, ids []int) error {
 // 输入：id 节点消息号
 // 输出：被删节点号；error
 func (i *Index) DeleteSubtree(ctx context.Context, id int) ([]int, error) {
-	ids, err := i.SubtreeIDs(ctx, id)
-	if err != nil || len(ids) == 0 {
-		return nil, err
-	}
+	var ids []int
 	if err := i.tx(ctx, func(tx *sql.Tx) error {
+		var err error
+		ids, err = subtreeIDsFrom(ctx, tx, id)
+		if err != nil || len(ids) == 0 {
+			return err
+		}
 		return deleteIDsTx(ctx, tx, ids)
 	}); err != nil {
 		return nil, err
+	}
+	if len(ids) == 0 {
+		return nil, nil
 	}
 	return ids, nil
 }

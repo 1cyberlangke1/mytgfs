@@ -72,6 +72,10 @@ func (b *Bus) PublishEvery(topic string, every time.Duration) {
 	}
 	now := time.Now()
 	b.mu.Lock()
+	if b.closed {
+		b.mu.Unlock()
+		return
+	}
 	if b.last == nil {
 		b.last = make(map[string]time.Time)
 	}

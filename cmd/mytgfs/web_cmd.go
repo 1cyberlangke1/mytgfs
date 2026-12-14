@@ -28,7 +28,6 @@ import (
 	"mytgfs/internal/push"
 	"mytgfs/internal/queue"
 	"mytgfs/internal/sessionstore"
-	tgsync "mytgfs/internal/sync"
 	"mytgfs/internal/telegramstore"
 	"mytgfs/internal/tgclient"
 	"mytgfs/internal/trayapp"
@@ -180,7 +179,7 @@ func runWeb(args []string) {
 		}
 		syncInterval := trayapp.SyncInterval(cur.Mount.SyncSeconds)
 		syncOn := trayapp.SyncEnabledFrom(appRoot.Config)
-		differ := &tgsync.TelegramChannelDiffer{API: client.API(), ChannelID: wv.chatID}
+		differ := newChannelDiffer(client.API(), wv.chatID, wv.idx)
 		vctx, vcancel := context.WithCancel(vsync)
 		done := make(chan struct{})
 		wv.mu.Lock()

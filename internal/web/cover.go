@@ -120,7 +120,11 @@ func serveCover(w http.ResponseWriter, r *http.Request, covers CoverSource, vol 
 		return
 	}
 	w.Header().Set("ETag", `"`+version+`"`)
-	w.Header().Set("Cache-Control", "private, max-age=604800")
+	if r.URL.Query().Get("v") != "" {
+		w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
+	} else {
+		w.Header().Set("Cache-Control", "private, max-age=604800")
+	}
 	if etagMatches(r.Header.Get("If-None-Match"), version) {
 		w.WriteHeader(http.StatusNotModified)
 		return

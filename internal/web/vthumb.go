@@ -55,14 +55,22 @@ func handleFileVideoThumb(dir string, fn VideoThumbFunc) http.HandlerFunc {
 		verKey := posterVersionKey(ver)
 		ph := pathHash(vol, p)
 		key := ph + "-" + verKey
-		w.Header().Set("ETag", `"`+key+`"`)
-		w.Header().Set("Cache-Control", "private, max-age=86400")
+		setCacheHeaders := func() {
+			w.Header().Set("ETag", `"`+key+`"`)
+			if ver != "" {
+				w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
+			} else {
+				w.Header().Set("Cache-Control", "private, max-age=86400")
+			}
+		}
 		if etagMatches(r.Header.Get("If-None-Match"), key) {
+			setCacheHeaders()
 			w.WriteHeader(http.StatusNotModified)
 			return
 		}
 		cacheFile := posterPath(dir, vol, p, ver)
 		if b, rerr := os.ReadFile(cacheFile); rerr == nil && len(b) > 0 {
+			setCacheHeaders()
 			writeThumb(w, b)
 			return
 		}
@@ -106,6 +114,7 @@ func handleFileVideoThumb(dir string, fn VideoThumbFunc) http.HandlerFunc {
 			http.Error(w, i18n.T("err.thumb_missing"), http.StatusNotFound)
 			return
 		}
+		setCacheHeaders()
 		writeThumb(w, data)
 	}
 }

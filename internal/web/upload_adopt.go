@@ -174,6 +174,10 @@ func (u *uploadAPI) handleAdopt(w http.ResponseWriter, r *http.Request) {
 	if strings.HasPrefix(src, "/proc/self/fd/") {
 		tmp, sz, sum, cpErr := copyFdToTemp(u.tmpDir, src)
 		if cpErr != nil {
+			if errors.Is(cpErr, errUploadTooLarge) {
+				replyJSONError(w, http.StatusRequestEntityTooLarge, i18n.T("err.upload_too_large"))
+				return
+			}
 			// 安卓的 SAF fd 可能不允许二次打开：这里必须留下系统错误，
 			// 否则前端只会看到一个笼统的 400。
 			slog.Warn("adopt copy failed", "src", src, "dir", u.tmpDir, "err", cpErr)
@@ -203,6 +207,11 @@ func (u *uploadAPI) handleAdopt(w http.ResponseWriter, r *http.Request) {
 		if statErr != nil || st.IsDir() || st.Size() <= 0 {
 			f.Close()
 			replyJSONError(w, http.StatusBadRequest, i18n.T("err.upload_empty"))
+			return
+		}
+		if st.Size() > uploadMaxFileSize {
+			f.Close()
+			replyJSONError(w, http.StatusRequestEntityTooLarge, i18n.T("err.upload_too_large"))
 			return
 		}
 		sum, hashErr := upload.Hash(f, st.Size())
@@ -239,7 +248,13 @@ func (u *uploadAPI) handleAdopt(w http.ResponseWriter, r *http.Request) {
 // 输入：dir 临时目录；src fd 路径
 // 输出：新文件路径、字节数、十六进制 SHA-256、error
 // 预期：一遍拷贝同步算摘要，消除二次整文件读盘；入库前做一次 Sync 避免队列读到短文件
+var errUploadTooLarge = errors.New("upload exceeds max file size")
+
 func copyFdToTemp(dir, src string) (string, int64, string, error) {
+	return copyFdToTempLimit(dir, src, uploadMaxFileSize)
+}
+
+func copyFdToTempLimit(dir, src string, maxSize int64) (string, int64, string, error) {
 	in, err := openHostFile(src)
 	if err != nil {
 		return "", 0, "", err
@@ -259,8 +274,11 @@ func copyFdToTemp(dir, src string) (string, int64, string, error) {
 	name := out.Name()
 	h := sha256.New()
 	bp := getCopyBuf()
-	n, err := io.CopyBuffer(io.MultiWriter(out, h), in, *bp)
+	n, err := io.CopyBuffer(io.MultiWriter(out, h), io.LimitReader(in, maxSize+1), *bp)
 	putCopyBuf(bp)
+	if err == nil && n > maxSize {
+		err = errUploadTooLarge
+	}
 	if err == nil {
 		err = out.Sync()
 	}

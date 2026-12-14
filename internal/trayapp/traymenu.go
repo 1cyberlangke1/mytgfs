@@ -5,6 +5,7 @@ package trayapp
 import (
 	"fmt"
 	"path"
+	"strconv"
 	"strings"
 	"time"
 
@@ -138,7 +139,7 @@ func (rt *trayRuntime) tooltipText() (string, bool) {
 		downloads   int
 		others      int
 	)
-	active := make(map[int64]bool)
+	active := make(map[string]bool)
 	for _, v := range rt.reg.Snapshot() {
 		if v.fsys == nil {
 			continue
@@ -160,14 +161,15 @@ func (rt *trayRuntime) tooltipText() (string, bool) {
 			if it.Size <= 0 {
 				continue
 			}
-			active[it.ID] = true
+			jobKey := v.name + ":" + strconv.FormatInt(it.ID, 10)
+			active[jobKey] = true
 			var speed int64
-			if prev, ok := rt.upSamples[it.ID]; ok {
+			if prev, ok := rt.upSamples[jobKey]; ok {
 				if dt := now.Sub(prev.at).Seconds(); dt > 0 && it.Done >= prev.done {
 					speed = int64(float64(it.Done-prev.done) / dt)
 				}
 			}
-			rt.upSamples[it.ID] = tipSample{done: it.Done, at: now}
+			rt.upSamples[jobKey] = tipSample{done: it.Done, at: now}
 			name := path.Base(it.Name)
 			if speed > 0 {
 				uploadLines = append(uploadLines, fmt.Sprintf(i18n.T("tray.tip.upload_speed"),

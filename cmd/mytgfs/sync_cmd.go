@@ -14,6 +14,7 @@ import (
 	"fmt"
 	"mytgfs/internal/app"
 	"mytgfs/internal/i18n"
+	"mytgfs/internal/index"
 	tgsync "mytgfs/internal/sync"
 	"mytgfs/internal/ui"
 )
@@ -48,7 +49,7 @@ func runSync(args []string) {
 			stats["nodes"] = n
 			ui.Out(i18n.T("cli.rebuild_stats", n))
 		} else {
-			d := &tgsync.TelegramChannelDiffer{API: s.Client.API(), ChannelID: s.Volume.ChatID}
+			d := newChannelDiffer(s.Client.API(), s.Volume.ChatID, s.Index)
 			res, serr := tgsync.SyncChannel(ctx, s.Index, d, s.Store(), *limit)
 			if serr != nil {
 				return serr
@@ -78,4 +79,13 @@ func runSync(args []string) {
 	}
 	ui.Print(stats)
 	ui.Out(i18n.T("cli.sync_ok", entries))
+}
+
+// newChannelDiffer 构造频道增量差异拉取器，并注入基于卷索引的 access_hash 本地缓存。
+func newChannelDiffer(api tgsync.ChannelDiffAPI, chatID int64, idx *index.Index) *tgsync.TelegramChannelDiffer {
+	return &tgsync.TelegramChannelDiffer{
+		API:       api,
+		ChannelID: chatID,
+		Cache:     app.NewChannelCache(idx),
+	}
 }

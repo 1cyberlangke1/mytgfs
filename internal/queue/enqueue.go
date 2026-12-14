@@ -157,6 +157,11 @@ UPDATE jobs SET state = ?, err = '', updated_at = ? WHERE id = ? AND state = ?`,
 		return ErrJobFinished
 	}
 	q.cancelMu.Lock()
+	if fn, ok := q.cancels[id]; ok {
+		q.cancelMu.Unlock()
+		fn()
+		return nil
+	}
 	q.cancelReq[id] = struct{}{}
 	q.cancelMu.Unlock()
 	return nil

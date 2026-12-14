@@ -160,27 +160,24 @@ func (h *Hub) UpdateProgress(activeCount int, title, body string, percent int) {
 	if h == nil {
 		return
 	}
+	h.progMu.Lock()
+	defer h.progMu.Unlock()
 	if activeCount <= 0 {
-		h.progMu.Lock()
 		if !h.progressShown {
-			h.progMu.Unlock()
 			return
 		}
 		h.progressShown = false
 		h.lastProgressAt = time.Time{}
-		h.progMu.Unlock()
 		h.safeClearProgress()
 		return
 	}
 	if !h.isProgressEnabled() {
-		h.progMu.Lock()
-		wasShown := h.progressShown
+		if !h.progressShown {
+			return
+		}
 		h.progressShown = false
 		h.lastProgressAt = time.Time{}
-		h.progMu.Unlock()
-		if wasShown {
-			h.safeClearProgress()
-		}
+		h.safeClearProgress()
 		return
 	}
 	if percent < 0 {
@@ -195,14 +192,11 @@ func (h *Hub) UpdateProgress(activeCount int, title, body string, percent int) {
 	if closed {
 		return
 	}
-	h.progMu.Lock()
 	if h.progressShown && now.Sub(h.lastProgressAt) < h.progressInterval {
-		h.progMu.Unlock()
 		return
 	}
 	h.progressShown = true
 	h.lastProgressAt = now
-	h.progMu.Unlock()
 	h.safeUpdateProgress(title, body, percent)
 }
 

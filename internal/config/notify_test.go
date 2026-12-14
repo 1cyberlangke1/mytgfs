@@ -109,3 +109,48 @@ func TestNotifyTopLevelTOML(t *testing.T) {
 		t.Fatal("顶层 notify_android_progress 应为 true")
 	}
 }
+
+// TestNotifyDisableOverridesLegacyTopLevel 验证存在旧版顶层开关为 true 时，
+// 通过 SetKey 写 [notify] = false（以及 [notify] 与顶层并存）均能真正关闭通知。
+func TestNotifyDisableOverridesLegacyTopLevel(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "legacy.toml")
+	body := "notify_transfer_complete = true\nnotify_android_progress = true\n[web]\nport = 8720\n"
+	if err := os.WriteFile(p, []byte(body), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := SetKey(p, "notify.notify_transfer_complete", "false"); err != nil {
+		t.Fatalf("SetKey notify_transfer_complete=false: %v", err)
+	}
+	if err := SetKey(p, "notify.notify_android_progress", "false"); err != nil {
+		t.Fatalf("SetKey notify_android_progress=false: %v", err)
+	}
+
+	cfg, err := Load(p)
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if cfg.TransferCompleteNotify() || cfg.NotifyTransferComplete {
+		t.Fatal("旧版顶层为 true 时，SetKey 关掉 notify_transfer_complete 后应为 false")
+	}
+	if cfg.AndroidProgressNotify() || cfg.NotifyAndroidProgress {
+		t.Fatal("旧版顶层为 true 时，SetKey 关掉 notify_android_progress 后应为 false")
+	}
+
+	// 直接加载同时包含旧版顶层 true 与 [notify] false 的配置：[notify] 应优先
+	p2 := filepath.Join(t.TempDir(), "both.toml")
+	both := "notify_transfer_complete = true\nnotify_android_progress = true\n[notify]\nnotify_transfer_complete = false\nnotify_android_progress = false\n"
+	if err := os.WriteFile(p2, []byte(both), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg2, err := Load(p2)
+	if err != nil {
+		t.Fatalf("Load both: %v", err)
+	}
+	if cfg2.TransferCompleteNotify() || cfg2.NotifyTransferComplete {
+		t.Fatal("[notify] notify_transfer_complete = false 应覆盖顶层 true")
+	}
+	if cfg2.AndroidProgressNotify() || cfg2.NotifyAndroidProgress {
+		t.Fatal("[notify] notify_android_progress = false 应覆盖顶层 true")
+	}
+}

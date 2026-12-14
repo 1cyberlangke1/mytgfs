@@ -7,14 +7,17 @@ import (
 	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"io"
 	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"github.com/natefinch/atomic"
 
+	"mytgfs/internal/fm"
 	"mytgfs/internal/i18n"
 )
 
@@ -81,12 +84,17 @@ func isJPEGHeader(b []byte) bool {
 	return len(b) >= 4 && b[0] == 0xFF && b[1] == 0xD8 && b[2] == 0xFF
 }
 
-// handleAPIPoster 保存浏览器抽出的视频封面。
-//
-// 输入：POST /api/poster?vol=&path=，body 为 JPEG
-// 输出：{"ok":true}；400 参数缺失/空体/非 JPEG；413 超限
-// 预期：只写本地缓存，不改索引与 Telegram
+// handleAPIPoster 保存浏览器抽出的视频封面（无文件后端查版本时的兼容入口）。
 func handleAPIPoster(dir string, allowHostSrc ...bool) http.HandlerFunc {
+	return handleAPIPosterWithFiles(dir, nil, allowHostSrc...)
+}
+
+// handleAPIPosterWithFiles 保存浏览器抽出的视频封面，并与 /api/vthumb 对齐版本缓存键。
+//
+// 输入：POST /api/poster?vol=&path=[&v=]，body 为 JPEG
+// 输出：{"ok":true}；400 参数缺失/空体/非 JPEG；413 超限
+// 预期：未传 v 时按节点修改时间（RFC3339）对齐 /api/vthumb 缓存键；只写本地缓存
+func handleAPIPosterWithFiles(dir string, files func(string) (fm.Files, bool), allowHostSrc ...bool) http.HandlerFunc {
 	allowSrc := len(allowHostSrc) == 0 || allowHostSrc[0]
 	return func(w http.ResponseWriter, r *http.Request) {
 		if !requirePost(w, r) {
@@ -108,11 +116,28 @@ func handleAPIPoster(dir string, allowHostSrc ...bool) http.HandlerFunc {
 		}
 		body := http.MaxBytesReader(w, r.Body, maxPosterBytes)
 		data, err := io.ReadAll(body)
-		if err != nil || !isJPEGHeader(data) {
+		if err != nil {
+			var tooLarge *http.MaxBytesError
+			if errors.As(err, &tooLarge) {
+				replyJSONError(w, http.StatusRequestEntityTooLarge, i18n.T("err.cover_too_large"))
+				return
+			}
 			replyJSONError(w, http.StatusBadRequest, i18n.T("err.http_bad_request"))
 			return
 		}
-		target := posterPath(dir, vol, p, q.Get("v"))
+		if !isJPEGHeader(data) {
+			replyJSONError(w, http.StatusBadRequest, i18n.T("err.http_bad_request"))
+			return
+		}
+		ver := q.Get("v")
+		if ver == "" && files != nil {
+			if m, ok := files(vol); ok {
+				if e, ierr := m.Info(r.Context(), p); ierr == nil && !e.Dir && !e.Mod.IsZero() {
+					ver = e.Mod.UTC().Format(time.RFC3339)
+				}
+			}
+		}
+		target := posterPath(dir, vol, p, ver)
 		if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
 			replyJSONError(w, http.StatusInternalServerError, i18n.T("err.http_bad_request"))
 			return

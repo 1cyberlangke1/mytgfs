@@ -154,8 +154,8 @@ func TestSchemaCarriesLimits(t *testing.T) {
 	for _, s := range Schema() {
 		byKey[s.Key] = s
 	}
-	if s := byKey["web.port"]; s.Min != 0 || s.Max != 65535 {
-		t.Errorf("web.port 范围 = %d..%d", s.Min, s.Max)
+	if s := byKey["web.port"]; s.Min == nil || s.Max == nil || *s.Min != 0 || *s.Max != 65535 {
+		t.Errorf("web.port 范围 = %v..%v", s.Min, s.Max)
 	}
 	if s := byKey["log.level"]; len(s.Options) != 4 {
 		t.Errorf("log.level 枚举 = %v", s.Options)

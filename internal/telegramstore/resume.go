@@ -303,9 +303,11 @@ func (s *Store) sendParts(ctx context.Context, r io.ReaderAt, size int64, resume
 				// 按时间落盘：快网络少写盘，慢网络也不会丢太多进度；
 				// 只在锁内拍位图快照，写盘放到锁外，慢盘不阻塞其他 worker 推进
 				var snap map[int]bool
-				if now := time.Now(); now.Sub(lastSave) >= resumeSaveInterval {
-					lastSave = now
-					snap = maps.Clone(done)
+				if total > 1 {
+					if now := time.Now(); now.Sub(lastSave) >= resumeSaveInterval {
+						lastSave = now
+						snap = maps.Clone(done)
+					}
 				}
 				mu.Unlock()
 				if snap != nil {

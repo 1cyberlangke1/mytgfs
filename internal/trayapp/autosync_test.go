@@ -128,7 +128,7 @@ func (f *ptsDiffer) ChannelDifference(_ context.Context, pts, _ int) (tgsync.Dif
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.calls++
-	return tgsync.Difference{Pts: pts + 1, Final: true}, nil
+	return tgsync.Difference{Pts: pts + 1, Final: true, MetaChanged: true}, nil
 }
 
 // TestAutoSyncInvalidatesCoverOnPtsMove pts 推进时失效头像缓存并空列表通知。
@@ -360,7 +360,7 @@ func TestAutoSyncEmptyBackoffHiddenAndWake(t *testing.T) {
 	}
 }
 
-// TestAutoSyncFileWriteDoesNotInvalidateCover 普通文件写入不应触发封面缓存失效，TooLong 才失效。
+// TestAutoSyncFileWriteDoesNotInvalidateCover 仅 MetaChanged 或 Truncated(TooLong) 才触发封面缓存失效。
 func TestAutoSyncFileWriteDoesNotInvalidateCover(t *testing.T) {
 	if shouldInvalidateCover(tgsync.ChannelSyncResult{Pulled: 1, PtsMoved: true}) {
 		t.Fatal("普通文件写入不应触发 InvalidateCover")
@@ -368,8 +368,14 @@ func TestAutoSyncFileWriteDoesNotInvalidateCover(t *testing.T) {
 	if !shouldInvalidateCover(tgsync.ChannelSyncResult{Truncated: true}) {
 		t.Fatal("TooLong(Truncated) 应触发 InvalidateCover")
 	}
-	if !shouldInvalidateCover(tgsync.ChannelSyncResult{PtsMoved: true}) {
-		t.Fatal("纯非文件 pts 推进应触发 InvalidateCover")
+	if !shouldInvalidateCover(tgsync.ChannelSyncResult{MetaChanged: true, Pulled: 1, PtsMoved: true}) {
+		t.Fatal("MetaChanged 与 Pulled 同时为真时应触发 InvalidateCover")
+	}
+	if !shouldInvalidateCover(tgsync.ChannelSyncResult{MetaChanged: true, Deleted: 1, PtsMoved: true}) {
+		t.Fatal("MetaChanged 与 Deleted 同时为真时应触发 InvalidateCover")
+	}
+	if shouldInvalidateCover(tgsync.ChannelSyncResult{PtsMoved: true, Pulled: 0, Deleted: 0, MetaChanged: false, Truncated: false}) {
+		t.Fatal("纯非文件 pts 推进且 MetaChanged/Truncated 均为 false 时不应触发 InvalidateCover")
 	}
 }
 

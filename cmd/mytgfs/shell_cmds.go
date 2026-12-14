@@ -328,7 +328,7 @@ func (sh *shell) sync(args []string) error {
 		sh.outln(i18n.T("cli.rebuild_stats", n))
 		return nil
 	}
-	d := &tgsync.TelegramChannelDiffer{API: sh.s.Client.API(), ChannelID: sh.s.Volume.ChatID}
+	d := newChannelDiffer(sh.s.Client.API(), sh.s.Volume.ChatID, sh.s.Index)
 	res, err := tgsync.SyncChannel(sh.ctx, sh.s.Index, d, sh.s.Store(), limit)
 	if err != nil {
 		return err

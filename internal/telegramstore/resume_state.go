@@ -147,12 +147,12 @@ func (s *Store) clearResume(key string) {
 		return
 	}
 	s.saveMu.Lock()
+	defer s.saveMu.Unlock()
 	for id := range s.saveSizes {
 		if id.key == key {
 			delete(s.saveSizes, id)
 		}
 	}
-	s.saveMu.Unlock()
 	if err := s.resumeStore.Clear(key); err != nil {
 		slog.Debug(i18n.T("log.resume_delete"), "err", err)
 	}

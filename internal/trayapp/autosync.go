@@ -7,7 +7,6 @@ package trayapp
 
 import (
 	"context"
-	"reflect"
 	"sync"
 	"time"
 
@@ -128,76 +127,16 @@ func nextSyncInterval(base, maxWait time.Duration, emptyStreak int, hidden bool,
 }
 
 // shouldInvalidateCover 判断本轮同步结果是否需要失效频道封面缓存。
-// 仅当差异过大（TooLong/Truncated）、结果显式标记频道资料变化，或纯非文件 pts 推进时才失效，
-// 避免普通文件上传/删除触发无谓的封面重拉。
+// 仅当结果显式标记频道资料变化（MetaChanged）或差异过大（Truncated/TooLong）时才失效，
+// 避免普通文件写入或无关 pts 推进触发无谓的封面重拉。
 func shouldInvalidateCover(res tgsync.ChannelSyncResult) bool {
-	if res.Truncated {
-		return true
-	}
-	if v, ok := extractProfileChanged(res); ok {
-		return v
-	}
-	return res.PtsMoved && res.Pulled == 0 && res.Deleted == 0
-}
-
-func extractProfileChanged(res any) (bool, bool) {
-	if p, ok := res.(interface{ ProfileChanged() bool }); ok {
-		return p.ProfileChanged(), true
-	}
-	if p, ok := res.(interface{ ChannelProfileChanged() bool }); ok {
-		return p.ChannelProfileChanged(), true
-	}
-	rv := reflect.ValueOf(res)
-	if rv.Kind() == reflect.Pointer {
-		if rv.IsNil() {
-			return false, false
-		}
-		rv = rv.Elem()
-	}
-	if rv.Kind() != reflect.Struct {
-		return false, false
-	}
-	for _, field := range []string{"ProfileChanged", "ChannelProfileChanged"} {
-		f := rv.FieldByName(field)
-		if f.IsValid() && f.Kind() == reflect.Bool {
-			return f.Bool(), true
-		}
-	}
-	return false, false
+	return res.MetaChanged || res.Truncated
 }
 
 // syncResultTimeout 提取服务端建议的最小轮询间隔（若同步结果携带 Timeout）。
-func syncResultTimeout(res any) time.Duration {
-	if t, ok := res.(interface{ SyncTimeout() time.Duration }); ok {
-		return t.SyncTimeout()
-	}
-	if t, ok := res.(interface{ TimeoutSeconds() int }); ok {
-		if sec := t.TimeoutSeconds(); sec > 0 {
-			return time.Duration(sec) * time.Second
-		}
-	}
-	rv := reflect.ValueOf(res)
-	if rv.Kind() == reflect.Pointer {
-		if rv.IsNil() {
-			return 0
-		}
-		rv = rv.Elem()
-	}
-	if rv.Kind() != reflect.Struct {
-		return 0
-	}
-	f := rv.FieldByName("Timeout")
-	if !f.IsValid() {
-		return 0
-	}
-	if f.Type() == reflect.TypeOf(time.Duration(0)) {
-		return time.Duration(f.Int())
-	}
-	switch f.Kind() {
-	case reflect.Int, reflect.Int32, reflect.Int64:
-		if sec := f.Int(); sec > 0 {
-			return time.Duration(sec) * time.Second
-		}
+func syncResultTimeout(res tgsync.ChannelSyncResult) time.Duration {
+	if res.Timeout > 0 {
+		return time.Duration(res.Timeout) * time.Second
 	}
 	return 0
 }

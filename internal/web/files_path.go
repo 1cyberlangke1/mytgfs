@@ -20,13 +20,17 @@ import (
 //   - rel 必须带文件名（以 / 结尾视为目录路径，直接拒绝）
 //   - rel 里的 .. 段一律拒绝，防止写到卷外或其它目录
 func uploadTarget(dir, rel, name string) (string, error) {
+	base, ok := cleanUploadDir(dir)
+	if !ok {
+		return "", fm.ErrBadPath
+	}
 	rel = strings.TrimSpace(rel)
 	if rel == "" {
 		n := safeName(name)
 		if n == "" {
 			return "", fm.ErrBadPath
 		}
-		return path.Join(dir, n), nil
+		return path.Join(base, n), nil
 	}
 	if strings.HasSuffix(rel, "/") || strings.HasSuffix(rel, `\`) {
 		return "", fm.ErrBadPath
@@ -35,7 +39,29 @@ func uploadTarget(dir, rel, name string) (string, error) {
 	if !ok {
 		return "", fm.ErrBadPath
 	}
-	return path.Join(dir, n), nil
+	return path.Join(base, n), nil
+}
+
+// cleanUploadDir 校验并规范化上传目标目录，拒绝任何 ".." 路径段。
+func cleanUploadDir(dir string) (string, bool) {
+	dir = strings.ReplaceAll(strings.TrimSpace(dir), `\`, "/")
+	if dir == "" || dir == "/" {
+		return "/", true
+	}
+	var segs []string
+	for seg := range strings.SplitSeq(strings.TrimPrefix(dir, "/"), "/") {
+		switch seg {
+		case "", ".":
+			continue
+		case "..":
+			return "", false
+		}
+		segs = append(segs, seg)
+	}
+	if len(segs) == 0 {
+		return "/", true
+	}
+	return "/" + strings.Join(segs, "/"), true
 }
 
 // cleanRelPath 规范化浏览器给的相对路径。

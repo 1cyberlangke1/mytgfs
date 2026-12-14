@@ -28,20 +28,26 @@ type Config struct {
 	BackfillThumbOnDownload bool `toml:"backfill_thumb_on_download"`
 }
 
-// Notify 是通知配置段，所有开关默认关闭。
+// Notify 是通知配置段，所有开关默认关闭；显式配置时优先于旧版顶层字段。
 type Notify struct {
-	NotifyTransferComplete bool `toml:"notify_transfer_complete"`
-	NotifyAndroidProgress  bool `toml:"notify_android_progress"`
+	NotifyTransferComplete *bool `toml:"notify_transfer_complete"`
+	NotifyAndroidProgress  *bool `toml:"notify_android_progress"`
 }
 
 // TransferCompleteNotify 返回是否启用传输完成通知（默认 false）。
 func (c Config) TransferCompleteNotify() bool {
-	return c.NotifyTransferComplete || c.Notify.NotifyTransferComplete
+	if c.Notify.NotifyTransferComplete != nil {
+		return *c.Notify.NotifyTransferComplete
+	}
+	return c.NotifyTransferComplete
 }
 
 // AndroidProgressNotify 返回是否启用 Android 传输进度通知（默认 false）。
 func (c Config) AndroidProgressNotify() bool {
-	return c.NotifyAndroidProgress || c.Notify.NotifyAndroidProgress
+	if c.Notify.NotifyAndroidProgress != nil {
+		return *c.Notify.NotifyAndroidProgress
+	}
+	return c.NotifyAndroidProgress
 }
 
 // BackfillThumbEnabled 返回下载完成后是否用本地文件补全缺失缩略图（默认 true）。
@@ -205,15 +211,17 @@ func Load(path string) (Config, error) {
 	if err != nil {
 		return c, err
 	}
-	if c.Notify.NotifyTransferComplete {
-		c.NotifyTransferComplete = true
-	} else if c.NotifyTransferComplete {
-		c.Notify.NotifyTransferComplete = true
+	if md.IsDefined("notify", "notify_transfer_complete") && c.Notify.NotifyTransferComplete != nil {
+		c.NotifyTransferComplete = *c.Notify.NotifyTransferComplete
+	} else if md.IsDefined("notify_transfer_complete") {
+		v := c.NotifyTransferComplete
+		c.Notify.NotifyTransferComplete = &v
 	}
-	if c.Notify.NotifyAndroidProgress {
-		c.NotifyAndroidProgress = true
-	} else if c.NotifyAndroidProgress {
-		c.Notify.NotifyAndroidProgress = true
+	if md.IsDefined("notify", "notify_android_progress") && c.Notify.NotifyAndroidProgress != nil {
+		c.NotifyAndroidProgress = *c.Notify.NotifyAndroidProgress
+	} else if md.IsDefined("notify_android_progress") {
+		v := c.NotifyAndroidProgress
+		c.Notify.NotifyAndroidProgress = &v
 	}
 	switch {
 	case md.IsDefined("downloads", "backfill_thumb_on_download") && c.Downloads.BackfillThumbOnDownload != nil:

@@ -205,7 +205,7 @@ func newMux(configPath string, opts Options, embedded bool) *router {
 	rt.route("/api/downloads/open-file", handleAPIDownloadOpenFile(dl))
 	rt.route("/api/thumb", handleFileThumb(api))
 	rt.route("/api/vthumb", handleFileVideoThumb(opts.ThumbDir, opts.VideoThumb))
-	rt.route("/api/poster", handleAPIPoster(opts.ThumbDir, embedded))
+	rt.route("/api/poster", handleAPIPosterWithFiles(opts.ThumbDir, opts.Files, embedded))
 	rt.route("/api/cover", handleVolumeCover(opts.Cover, embedded))
 	rt.route("/api/rebuild", handleAPIRebuild(opts))
 	rt.route("/api/volumes", handleAPIVolumes(opts))
@@ -231,25 +231,37 @@ func newMux(configPath string, opts Options, embedded bool) *router {
 
 	// 分片上传会话（大文件续传）
 	up := newUploadAPIWithMode(opts.Files, opts.TempDir, embedded)
-	if up != nil && api != nil {
-		up.thumbs = api.thumbs
-	}
-	rt.routeFunc("/api/upload/init", up.handleInit)
-	rt.routeFunc("/api/upload/chunk", up.handleChunk)
-	rt.routeFunc("/api/upload/thumb", up.handleThumb)
-	rt.routeFunc("/api/upload/commit", up.handleCommit)
-	// 按路径接管：选择器已把文件落盘，面板只传路径，字节不过桥
-	rt.routeFunc("/api/upload/adopt", up.handleAdopt)
-	rt.routeFunc("/api/upload", func(w http.ResponseWriter, r *http.Request) {
-		switch r.Method {
-		case http.MethodGet:
-			up.handleStatus(w, r)
-		case http.MethodDelete:
-			up.handleAbort(w, r)
-		default:
-			replyJSONError(w, http.StatusMethodNotAllowed, "method not allowed")
+	if up != nil {
+		if api != nil {
+			up.thumbs = api.thumbs
 		}
-	})
+		rt.routeFunc("/api/upload/init", up.handleInit)
+		rt.routeFunc("/api/upload/chunk", up.handleChunk)
+		rt.routeFunc("/api/upload/thumb", up.handleThumb)
+		rt.routeFunc("/api/upload/commit", up.handleCommit)
+		// 按路径接管：选择器已把文件落盘，面板只传路径，字节不过桥
+		rt.routeFunc("/api/upload/adopt", up.handleAdopt)
+		rt.routeFunc("/api/upload", func(w http.ResponseWriter, r *http.Request) {
+			switch r.Method {
+			case http.MethodGet:
+				up.handleStatus(w, r)
+			case http.MethodDelete:
+				up.handleAbort(w, r)
+			default:
+				replyJSONError(w, http.StatusMethodNotAllowed, "method not allowed")
+			}
+		})
+	} else {
+		noUpload := func(w http.ResponseWriter, _ *http.Request) {
+			replyJSONError(w, http.StatusServiceUnavailable, i18n.T("err.http_no_files"))
+		}
+		for _, pat := range []string{
+			"/api/upload/init", "/api/upload/chunk", "/api/upload/thumb",
+			"/api/upload/commit", "/api/upload/adopt", "/api/upload",
+		} {
+			rt.routeFunc(pat, noUpload)
+		}
+	}
 
 	rt.route("/", spaHandler())
 	return rt

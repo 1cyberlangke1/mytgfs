@@ -14,7 +14,6 @@ import (
 	"fmt"
 	"image"
 	"image/jpeg"
-	"io"
 	"log/slog"
 	"net/http"
 	"os"
@@ -172,41 +171,40 @@ func (c *thumbCache) obtain(ctx context.Context, vol, p, key string, gen func(co
 		return b
 	}
 	c.mu.Lock()
-	if g, ok := c.inflight[key]; ok {
-		c.mu.Unlock()
-		select {
-		case <-g.done:
-			return g.data
-		case <-ctx.Done():
-			return nil
-		}
+	g, ok := c.inflight[key]
+	if !ok {
+		g = &thumbGen{done: make(chan struct{})}
+		c.inflight[key] = g
+		genCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+		go func() {
+			defer cancel()
+			defer func() {
+				close(g.done)
+				c.mu.Lock()
+				delete(c.inflight, key)
+				c.mu.Unlock()
+			}()
+			select {
+			case c.sem <- struct{}{}:
+				defer func() { <-c.sem }()
+			case <-genCtx.Done():
+				return
+			}
+			b := gen(genCtx)
+			if b != nil {
+				c.save(vol, p, key, b)
+			}
+			g.data = b
+		}()
 	}
-	g := &thumbGen{done: make(chan struct{})}
-	c.inflight[key] = g
 	c.mu.Unlock()
 
-	defer func() {
-		close(g.done)
-		c.mu.Lock()
-		delete(c.inflight, key)
-		c.mu.Unlock()
-	}()
-
 	select {
-	case c.sem <- struct{}{}:
-		defer func() { <-c.sem }()
+	case <-g.done:
+		return g.data
 	case <-ctx.Done():
 		return nil
 	}
-
-	genCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
-	defer cancel()
-	b := gen(genCtx)
-	if b != nil {
-		c.save(vol, p, key, b)
-	}
-	g.data = b
-	return b
 }
 
 // load 返回缓存文件内容；未命中返回 nil。
@@ -281,14 +279,18 @@ func handleFileThumb(api *filesAPI) http.HandlerFunc {
 			return
 		}
 		key := thumbKey(vol, p, e)
-		w.Header().Set("ETag", `"`+key+`"`)
-		w.Header().Set("Cache-Control", "private, max-age=604800")
+		setCacheHeaders := func() {
+			w.Header().Set("ETag", `"`+key+`"`)
+			w.Header().Set("Cache-Control", "private, max-age=604800")
+		}
 		if etagMatches(r.Header.Get("If-None-Match"), key) {
+			setCacheHeaders()
 			w.WriteHeader(http.StatusNotModified)
 			return
 		}
 
 		if b := api.thumbs.load(vol, p, key); b != nil {
+			setCacheHeaders()
 			writeThumb(w, b)
 			return
 		}
@@ -310,6 +312,7 @@ func handleFileThumb(api *filesAPI) http.HandlerFunc {
 			http.Error(w, i18n.T("err.http_decode_failed"), http.StatusUnsupportedMediaType)
 			return
 		}
+		setCacheHeaders()
 		writeThumb(w, b)
 	}
 }
@@ -328,20 +331,8 @@ func generateThumb(ctx context.Context, m fm.Files, p string, side int) []byte {
 	if s, ok := f.(interface{ MarkStream() }); ok {
 		s.MarkStream()
 	}
-	// 先只读文件头拿尺寸：几 MB 的高压缩比 PNG 能解出上亿像素，
-	// 直接 Decode 等于让一张图把进程内存打满
-	cfg, _, cerr := image.DecodeConfig(f)
-	if cerr != nil {
-		return nil
-	}
-	if int64(cfg.Width)*int64(cfg.Height) > int64(thumbMaxPixels) {
-		return nil
-	}
-	if _, serr := f.Seek(0, io.SeekStart); serr != nil {
-		return nil
-	}
-	src, _, err := image.Decode(f)
-	if err != nil {
+	src, derr := decodeForThumb(f, side, int64(thumbMaxPixels))
+	if derr != nil {
 		return nil
 	}
 	dst := scaleThumb(src, side)
@@ -375,36 +366,11 @@ func generateLocalThumb(localPath string, side int) []byte {
 		return nil
 	}
 	defer f.Close()
-	cfg, _, cerr := image.DecodeConfig(f)
-	if cerr != nil || cfg.Width <= 0 || cfg.Height <= 0 {
-		return nil
-	}
-	if int64(cfg.Width)*int64(cfg.Height) > thumbMaxPixelsLocal {
-		return nil
-	}
-	if _, serr := f.Seek(0, io.SeekStart); serr != nil {
-		return nil
-	}
-	src, _, derr := image.Decode(f)
+	src, derr := decodeForThumb(f, side, thumbMaxPixelsLocal)
 	if derr != nil {
 		return nil
 	}
-	dst := scaleThumb(src, side)
-	var buf bytes.Buffer
-	for _, q := range []int{80, 62, 45} {
-		buf.Reset()
-		if err := jpeg.Encode(&buf, dst, &jpeg.Options{Quality: q}); err != nil {
-			return nil
-		}
-		if buf.Len() <= thumbMaxBytes {
-			out := make([]byte, buf.Len())
-			copy(out, buf.Bytes())
-			return out
-		}
-	}
-	out := make([]byte, buf.Len())
-	copy(out, buf.Bytes())
-	return out
+	return encodeBoundedJPEG(src, side, thumbMaxBytes)
 }
 
 // scaleThumb 等比缩放到指定最长边。

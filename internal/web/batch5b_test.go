@@ -298,9 +298,17 @@ func TestDownloadBackfillThumbOnDownloadEnabledAndDisabled(t *testing.T) {
 			t.Fatalf("expected 1 Open for download, got %d", opensAfterDL)
 		}
 
-		// 3. 下载后请求 /api/thumb
-		recPost := httptest.NewRecorder()
-		mux.ServeHTTP(recPost, httptest.NewRequest(http.MethodGet, "/api/thumb?vol=v1&path=/big8k.png", nil))
+		// 3. 下载后请求 /api/thumb（缩略图补全在后台异步执行，等待落盘完成）
+		var recPost *httptest.ResponseRecorder
+		thumbDeadline := time.Now().Add(2 * time.Second)
+		for {
+			recPost = httptest.NewRecorder()
+			mux.ServeHTTP(recPost, httptest.NewRequest(http.MethodGet, "/api/thumb?vol=v1&path=/big8k.png", nil))
+			if recPost.Code == wantThumbStatus || wantThumbStatus != http.StatusOK || time.Now().After(thumbDeadline) {
+				break
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
 		if recPost.Code != wantThumbStatus {
 			t.Fatalf("post-download /api/thumb status = %d, want %d (body=%s)", recPost.Code, wantThumbStatus, recPost.Body.String())
 		}

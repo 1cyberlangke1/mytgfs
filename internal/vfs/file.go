@@ -369,42 +369,44 @@ func (f *file) blockAt(off int64) ([]byte, int64, error) {
 	if data, ok := f.d.readCache().Get(key); ok && off < base+int64(len(data)) {
 		return data, base, nil
 	}
+	reqCtx := f.ctx
+	if reqCtx == nil {
+		reqCtx = f.d.ctx
+	}
 	if f.bypassCache {
-		data, err := f.readRange(base, int(want))
+		data, err := f.readRange(reqCtx, base, int(want))
 		if err != nil {
 			return nil, 0, err
 		}
 		return data, base, nil
 	}
 	sfKey := fmt.Sprintf("%d:%d:%d:%d:%d", key.scope, key.id, key.offset, key.index, key.length)
-	v, err, _ := f.d.blockSF.Do(sfKey, func() (any, error) {
+	ch := f.d.blockSF.DoChan(sfKey, func() (any, error) {
 		if data, ok := f.d.readCache().Get(key); ok && off < base+int64(len(data)) {
 			return data, nil
 		}
-		data, err := f.readRange(base, int(want))
+		sfCtx, cancel := context.WithTimeout(context.WithoutCancel(reqCtx), 60*time.Second)
+		defer cancel()
+		data, err := f.readRange(sfCtx, base, int(want))
 		if err != nil {
 			return nil, err
 		}
 		f.d.readCache().Put(key, data)
 		return data, nil
 	})
-	if err != nil {
-		return nil, 0, err
+	select {
+	case <-reqCtx.Done():
+		return nil, 0, reqCtx.Err()
+	case res := <-ch:
+		if res.Err != nil {
+			return nil, 0, res.Err
+		}
+		return res.Val.([]byte), base, nil
 	}
-	return v.([]byte), base, nil
 }
 
 // readRange 读取一块远端数据；file_reference 过期时刷新元数据并重试一次。
-//
-// 输入：ofst 卷内偏移；length 字节数
-// 输出：数据、error
-// 预期：刷新成功时只把新引用字段写回本地节点，名字/父号/路径保持库里现有值，
-// 避免用打开句柄时的旧快照覆盖同步循环刚应用的改名；不改动其它消息。
-func (f *file) readRange(ofst int64, length int) ([]byte, error) {
-	ctx := f.ctx
-	if ctx == nil {
-		ctx = f.d.ctx
-	}
+func (f *file) readRange(ctx context.Context, ofst int64, length int) ([]byte, error) {
 	prog := func(done int64) { f.trackProgress(done) }
 	data, err := f.d.store.ReadRange(ctx, partOf(*f.node), ofst, length, prog)
 	if err == nil {

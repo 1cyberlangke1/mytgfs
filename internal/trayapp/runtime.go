@@ -7,7 +7,6 @@ package trayapp
 
 import (
 	"context"
-	"fmt"
 	"net/http"
 	"os"
 	"runtime"
@@ -104,10 +103,10 @@ type trayRuntime struct {
 	tipMu     sync.Mutex
 	usage     []string
 	usageAt   time.Time
-	upSamples map[int64]tipSample
+	upSamples map[string]tipSample
 
 	xferMu        sync.Mutex
-	prevUploads   map[int64]string
+	prevUploads   map[string]string
 	prevDownloads map[string]string
 
 	// onIdlePrune 是空闲块缓存回收的扩展钩子（窗口隐藏、Android 退后台、空闲态触发）。
@@ -152,8 +151,8 @@ func newTrayRuntime(opts Options, cfg config.Config, cfgPath string, key []byte)
 		opts: opts, cfg: cfg, cfgPath: cfgPath, apiHash: cfg.APIHash(),
 		cancels:       map[string]context.CancelFunc{},
 		gone:          map[string]bool{},
-		upSamples:     map[int64]tipSample{},
-		prevUploads:   map[int64]string{},
+		upSamples:     map[string]tipSample{},
+		prevUploads:   map[string]string{},
 		prevDownloads: map[string]string{},
 		onIdlePrune:   defaultIdlePrune,
 	}
@@ -291,135 +290,6 @@ func newTrayRuntime(opts Options, cfg config.Config, cfgPath string, key []byte)
 	// 断点断片超过一天就清：Telegram 服务端临时区约一天过期，续不上的断点只会堆积
 	uploadcache.Sweep(datadir.Path("uploads"), 24*time.Hour)
 	return rt
-}
-
-// onEnterBackground 在 Android 退后台时停掉跨 JNI 推送并回收空闲块缓存。
-func (rt *trayRuntime) onEnterBackground() {
-	rt.winVisible.Store(false)
-	rt.pruneIdleCaches()
-}
-
-// onEnterForeground 在 Android 回前台时恢复推送（有积压则补推一次）并唤醒同步循环。
-func (rt *trayRuntime) onEnterForeground() {
-	if gateOnShow(&rt.winVisible, &rt.dirtyHidden) && rt.pushHub != nil {
-		rt.pushHub.Publish(push.TopicStatus)
-	}
-	rt.wakeAllSync()
-}
-
-// pruneIdleCaches 在窗口隐藏、Android 退后台或空闲态触发各卷空闲块缓存回收。
-func (rt *trayRuntime) pruneIdleCaches() {
-	if rt.reg != nil {
-		for _, tv := range rt.reg.Snapshot() {
-			if tv.fsys != nil {
-				pruneFSIdleCache(tv.fsys)
-			}
-		}
-	}
-	if rt.onIdlePrune != nil {
-		rt.onIdlePrune()
-	} else {
-		defaultIdlePrune()
-	}
-}
-
-// wakeAllSync 通知所有已挂载卷的自动同步协程立即复位退避并拉取一次差异。
-func (rt *trayRuntime) wakeAllSync() {
-	if rt.reg == nil {
-		return
-	}
-	for _, tv := range rt.reg.Snapshot() {
-		if tv.wake == nil {
-			continue
-		}
-		select {
-		case tv.wake <- struct{}{}:
-		default:
-		}
-	}
-}
-
-// syncTransferNotifications 对比活跃传输快照并驱动通知调度器（默认关闭时 0 次底层调用）。
-func (rt *trayRuntime) syncTransferNotifications() {
-	if rt.notifyHub == nil || rt.reg == nil {
-		return
-	}
-	curCfg := rt.appRoot.Config()
-	completeOn := curCfg.TransferCompleteNotify()
-	progressOn := curCfg.AndroidProgressNotify()
-	if !completeOn && !progressOn {
-		rt.notifyHub.UpdateProgress(0, "", "", 0)
-		return
-	}
-
-	curUploads := make(map[int64]string)
-	curDownloads := make(map[string]string)
-	var totalDone, totalSize int64
-	activeCount := 0
-
-	for _, tv := range rt.reg.Snapshot() {
-		if tv.fsys == nil {
-			continue
-		}
-		for _, tr := range tv.fsys.Transfers() {
-			if tr.Kind == vfs.TransferStream {
-				continue
-			}
-			key := tv.name + ":" + tr.Path
-			curDownloads[key] = tr.Path
-			activeCount++
-			if tr.Total > 0 {
-				totalDone += tr.Done
-				totalSize += tr.Total
-			}
-		}
-		if q := tv.fsys.Queue(); q != nil {
-			for _, it := range q.ActiveUploads() {
-				curUploads[it.ID] = it.Name
-				activeCount++
-				if it.Size > 0 {
-					totalDone += it.Done
-					totalSize += it.Size
-				}
-			}
-		}
-	}
-
-	var finishedUploads, finishedDownloads []string
-	rt.xferMu.Lock()
-	for id, name := range rt.prevUploads {
-		if _, still := curUploads[id]; !still {
-			finishedUploads = append(finishedUploads, name)
-		}
-	}
-	for key, name := range rt.prevDownloads {
-		if _, still := curDownloads[key]; !still {
-			finishedDownloads = append(finishedDownloads, name)
-		}
-	}
-	rt.prevUploads = curUploads
-	rt.prevDownloads = curDownloads
-	rt.xferMu.Unlock()
-
-	if completeOn {
-		for _, name := range finishedUploads {
-			rt.notifyHub.NotifyUploadComplete(name)
-		}
-		for _, name := range finishedDownloads {
-			rt.notifyHub.NotifyDownloadComplete(name)
-		}
-	}
-
-	if activeCount == 0 {
-		rt.notifyHub.UpdateProgress(0, "", "", 0)
-		return
-	}
-	pct := 0
-	if totalSize > 0 {
-		pct = int((totalDone * 100) / totalSize)
-	}
-	body := fmt.Sprintf("进行中 %d 项 · %d%%", activeCount, pct)
-	rt.notifyHub.UpdateProgress(activeCount, "mytgfs 传输中", body, pct)
 }
 
 // assetsHandler 返回面板路由的唯一出口。
@@ -579,17 +449,7 @@ func (rt *trayRuntime) run() error {
 	rt.setHandler(rt.buildPanel())
 
 	// 桌面传输通道：Hub 统一扇出，这里把主题翻成 Wails 原生事件名并同步通知状态
-	unsubscribe := rt.pushHub.Subscribe(func(topic string) {
-		rt.syncTransferNotifications()
-		if topic == push.TopicProgress || topic == push.TopicConfig {
-			rt.wakeAllSync()
-		}
-		// 窗口隐藏或 Android 退后台时不 Emit（只记脏标记），避免不断 eval / 跨 JNI 推送；
-		// 重新显示或回前台时由 gateOnShow 补推一次状态即可对齐
-		if gateEmit(&rt.winVisible, &rt.dirtyHidden) {
-			rt.wailsApp.Event.Emit(push.DesktopEvent(topic))
-		}
-	})
+	unsubscribe := rt.pushHub.Subscribe(rt.handlePushTopic)
 	defer unsubscribe()
 
 	defer func() {
@@ -609,4 +469,17 @@ func (rt *trayRuntime) run() error {
 		}
 	}()
 	return rt.wailsApp.Run()
+}
+
+// handlePushTopic 处理 pushHub 扇出的单个主题：更新通知、按需唤醒同步并向桌面窗口发事件。
+func (rt *trayRuntime) handlePushTopic(topic string) {
+	rt.syncTransferNotifications()
+	if topic == push.TopicConfig {
+		rt.wakeAllSync()
+	}
+	// 窗口隐藏或 Android 退后台时不 Emit（只记脏标记），避免不断 eval / 跨 JNI 推送；
+	// 重新显示或回前台时由 gateOnShow 补推一次状态即可对齐
+	if gateEmit(&rt.winVisible, &rt.dirtyHidden) && rt.wailsApp != nil {
+		rt.wailsApp.Event.Emit(push.DesktopEvent(topic))
+	}
 }

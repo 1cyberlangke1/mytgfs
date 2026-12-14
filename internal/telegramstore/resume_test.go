@@ -390,3 +390,49 @@ func TestUploadResumableConcurrentSaveOutsideLock(t *testing.T) {
 		t.Fatal("成功后断点应被清除")
 	}
 }
+
+type singlePartCountingResume struct {
+	mu     sync.Mutex
+	saves  int
+	clears int
+}
+
+func (c *singlePartCountingResume) Load(string) (*UploadResume, error) { return nil, nil }
+func (c *singlePartCountingResume) Save(string, *UploadResume) error {
+	c.mu.Lock()
+	c.saves++
+	c.mu.Unlock()
+	return nil
+}
+func (c *singlePartCountingResume) Clear(string) error {
+	c.mu.Lock()
+	c.clears++
+	c.mu.Unlock()
+	return nil
+}
+
+// TestSinglePartUploadNeverWritesOrClearsCheckpoint 单片上传即使超过落盘间隔也不写/不删断点。
+func TestSinglePartUploadNeverWritesOrClearsCheckpoint(t *testing.T) {
+	old := resumeSaveInterval
+	resumeSaveInterval = 0
+	defer func() { resumeSaveInterval = old }()
+
+	const size = 64 << 10
+	api := newFakeAPI()
+	api.uploadSize = size
+	s := New(api, 42)
+	s.SetInterval(0)
+	rs := &singlePartCountingResume{}
+	s.SetResumeStore(rs)
+
+	data := bytes.Repeat([]byte("s"), size)
+	if _, err := s.UploadResumable(context.Background(), bytes.NewReader(data), size, "single-k", "small.bin", "application/octet-stream", "p"); err != nil {
+		t.Fatalf("上传失败: %v", err)
+	}
+	rs.mu.Lock()
+	saves, clears := rs.saves, rs.clears
+	rs.mu.Unlock()
+	if saves != 0 || clears != 0 {
+		t.Fatalf("单片上传不应写或清断点: saves=%d clears=%d", saves, clears)
+	}
+}

@@ -201,10 +201,12 @@ func (v *VolumeFS) VideoThumb(ctx context.Context, path string) ([]byte, string,
 	}
 	data, terr := v.Store.Thumb(ctx, n.ID)
 	if terr == nil && len(data) > 0 {
-		// 回源成功顺手入库：下次也零请求
-		n.Thumb = data
-		if err := v.Index.PutNode(ctx, n); err != nil {
-			slog.Warn(i18n.T("log.thumb_index_failed"), "path", path, "err", err)
+		// 回源成功顺手入库：先按 ID 重读最新节点，避免覆盖并发改名或复活已删节点
+		if cur, still, gerr := v.Index.NodeByID(ctx, n.ID); gerr == nil && still {
+			cur.Thumb = data
+			if err := v.Index.PutNode(ctx, cur); err != nil {
+				slog.Warn(i18n.T("log.thumb_index_failed"), "path", path, "err", err)
+			}
 		}
 	}
 	return data, strconv.Itoa(n.ID), terr

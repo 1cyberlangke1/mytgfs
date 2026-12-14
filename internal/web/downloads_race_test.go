@@ -139,3 +139,83 @@ func TestPausedTaskDoesNotFinishAfterCancel(t *testing.T) {
 		}
 	}
 }
+
+// TestStartConcurrentPauseCancelClose 验证 Start 与 Pause/Cancel/Close 并发时无数据竞争。
+func TestStartConcurrentPauseCancelClose(t *testing.T) {
+	src := t.TempDir()
+	if err := os.WriteFile(filepath.Join(src, "item.bin"), bytes.Repeat([]byte("a"), 16<<10), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	dl := newDownloadStore(func() string { return dir }, func(string) (fm.Files, bool) {
+		return fmFunc(func(_ context.Context, p string) (vfs.File, error) {
+			f, err := os.Open(filepath.Join(src, filepath.FromSlash(p)))
+			if err != nil {
+				return nil, err
+			}
+			return &gatedFile{
+				File:    f,
+				started: make(chan struct{}),
+				gate:    make(chan struct{}),
+				once:    new(sync.Once),
+			}, nil
+		}), true
+	}, nil)
+	defer dl.Close()
+
+	stop := make(chan struct{})
+	var wg sync.WaitGroup
+	// 并发读取任务表并立刻 Pause/Cancel，覆盖 Start 解锁后到 clone() 之间的窗口
+	for range 2 {
+		wg.Go(func() {
+			for {
+				select {
+				case <-stop:
+					return
+				default:
+				}
+				for _, task := range dl.Tasks() {
+					_ = dl.Pause(task.ID)
+					_ = dl.Cancel(task.ID)
+				}
+			}
+		})
+	}
+
+	for range 80 {
+		task, err := dl.Start("demo", "/item.bin")
+		if err == nil {
+			_ = dl.Pause(task.ID)
+			_ = dl.Cancel(task.ID)
+		}
+	}
+	close(stop)
+	wg.Wait()
+
+	// 再测 Start 与 Close 并发
+	dir2 := t.TempDir()
+	dl2 := newDownloadStore(func() string { return dir2 }, func(string) (fm.Files, bool) {
+		return fmFunc(func(_ context.Context, p string) (vfs.File, error) {
+			f, err := os.Open(filepath.Join(src, filepath.FromSlash(p)))
+			if err != nil {
+				return nil, err
+			}
+			return &gatedFile{
+				File:    f,
+				started: make(chan struct{}),
+				gate:    make(chan struct{}),
+				once:    new(sync.Once),
+			}, nil
+		}), true
+	}, nil)
+	var wg2 sync.WaitGroup
+	wg2.Go(func() {
+		for range 20 {
+			_, _ = dl2.Start("demo", "/item.bin")
+		}
+	})
+	wg2.Go(func() {
+		dl2.Close()
+	})
+	wg2.Wait()
+}

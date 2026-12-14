@@ -51,8 +51,8 @@ var settings = map[string]setting{
 type SettingInfo struct {
 	Key     string   `json:"key"`
 	Kind    string   `json:"kind"` // string | int | bool
-	Min     int      `json:"min,omitempty"`
-	Max     int      `json:"max,omitempty"`
+	Min     *int     `json:"min,omitempty"`
+	Max     *int     `json:"max,omitempty"`
 	Options []string `json:"options,omitempty"`
 }
 
@@ -142,7 +142,8 @@ func Schema() []SettingInfo {
 		}
 		info := SettingInfo{Key: k, Kind: kind}
 		if lim, ok := settingLimits[k]; ok {
-			info.Min, info.Max = lim.min, lim.max
+			minV, maxV := lim.min, lim.max
+			info.Min, info.Max = &minV, &maxV
 		}
 		if opts, ok := settingOptions[k]; ok {
 			info.Options = opts
@@ -187,7 +188,13 @@ func SetKey(path, name, value string) error {
 	if err := validateValue(name, lit); err != nil {
 		return err
 	}
-	return rewriteSection(path, s.section, []string{s.key + " = " + lit}, nil)
+	if err := rewriteSection(path, s.section, []string{s.key + " = " + lit}, nil); err != nil {
+		return err
+	}
+	if s.section == "notify" {
+		return dropTopLevelKeys(path, s.key)
+	}
+	return nil
 }
 
 // GetKey 读取单个配置项。

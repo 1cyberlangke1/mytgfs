@@ -150,3 +150,40 @@ func stripInlineComment(v string) string {
 	}
 	return v
 }
+
+// dropTopLevelKeys 删除配置文件顶层（首个 [section] 之前）指定的旧版遗留键。
+func dropTopLevelKeys(path string, drop ...string) error {
+	if len(drop) == 0 {
+		return nil
+	}
+	old, err := os.ReadFile(path)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return err
+	}
+	managed := make(map[string]bool, len(drop))
+	for _, k := range drop {
+		managed[k] = true
+	}
+	lines := strings.Split(string(old), "\n")
+	out := make([]string, 0, len(lines))
+	inTop := true
+	changed := false
+	for _, line := range lines {
+		if inTop {
+			if strings.HasPrefix(strings.TrimSpace(line), "[") {
+				inTop = false
+			} else if k, _ := splitKeyValue(line); k != "" && managed[k] {
+				changed = true
+				continue
+			}
+		}
+		out = append(out, line)
+	}
+	if !changed {
+		return nil
+	}
+	return atomic.WriteFile(path, strings.NewReader(strings.Join(out, "\n")))
+}
