@@ -203,6 +203,7 @@ func (c *thumbCache) save(vol, p, key string, data []byte) {
 			_ = os.Remove(f)
 		}
 	}
+	maybePruneThumbs(c.dir)
 }
 
 // handleFileThumb 输出缩略图（GET /files/thumb?vol=&path=）。

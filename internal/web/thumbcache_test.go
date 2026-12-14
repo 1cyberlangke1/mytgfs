@@ -6,6 +6,7 @@ package web
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 )
@@ -93,6 +94,129 @@ func TestPosterPathSanitizesVersion(t *testing.T) {
 	empty := posterPath(dir, "demo", "/v.mp4", "")
 	if empty != zero {
 		t.Fatalf("空版本号应与 0 同路径: %s", empty)
+	}
+}
+
+// writeSizedForTest 写一个指定字节数的缓存文件并固定 ModTime（淘汰顺序的锚）。
+func writeSizedForTest(t *testing.T, path string, size int, mod time.Time) {
+	t.Helper()
+	writeFileForTest(t, path, strings.Repeat("x", size))
+	if err := os.Chtimes(path, mod, mod); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func assertExists(t *testing.T, path string) {
+	t.Helper()
+	if _, err := os.Stat(path); err != nil {
+		t.Fatalf("文件应保留: %s (%v)", path, err)
+	}
+}
+
+func assertGone(t *testing.T, path string) {
+	t.Helper()
+	if _, err := os.Stat(path); !os.IsNotExist(err) {
+		t.Fatalf("文件应被淘汰: %s (err=%v)", path, err)
+	}
+}
+
+// 未超上限：PruneCache 不删任何文件。
+func TestPruneCacheUnderLimitRemovesNothing(t *testing.T) {
+	dir := t.TempDir()
+	a := filepath.Join(dir, "demo", "a.jpg")
+	b := filepath.Join(dir, "demo2", "b.jpg")
+	writeFileForTest(t, a, strings.Repeat("x", 100))
+	writeFileForTest(t, b, strings.Repeat("x", 100))
+
+	removed, freed := PruneCache(dir, 1000)
+	if removed != 0 || freed != 0 {
+		t.Fatalf("removed=%d freed=%d; want (0, 0)", removed, freed)
+	}
+	assertExists(t, a)
+	assertExists(t, b)
+}
+
+// 超上限：跨卷子目录精确按最旧 ModTime 淘汰到 80% 以下，断言 removed/freedBytes 精确数值。
+// 总量 400（90+70+100+140），上限 250，目标 int64(250*0.8)=200：
+// 删 90 → 310 > 200，再删 70 → 240 > 200，再删 100 → 140 <= 200 停。
+// 期望 removed=3、freedBytes=260，仅最新文件保留。
+func TestPruneCacheOverLimitEvictsOldestTo80Percent(t *testing.T) {
+	if DefaultThumbCacheMaxBytes != 128<<20 {
+		t.Fatalf("DefaultThumbCacheMaxBytes = %d; want %d", DefaultThumbCacheMaxBytes, 128<<20)
+	}
+	dir := t.TempDir()
+	base := time.Date(2024, 1, 1, 0, 0, 0, 0, time.UTC)
+	oldest := filepath.Join(dir, "volA", "oldest.jpg")
+	second := filepath.Join(dir, "volB", "second.jpg")
+	third := filepath.Join(dir, "volA", "third.jpg")
+	newest := filepath.Join(dir, "volB", "newest.jpg")
+	writeSizedForTest(t, oldest, 90, base)
+	writeSizedForTest(t, second, 70, base.Add(time.Hour))
+	writeSizedForTest(t, third, 100, base.Add(2*time.Hour))
+	writeSizedForTest(t, newest, 140, base.Add(3*time.Hour))
+
+	removed, freed := PruneCache(dir, 250)
+	if removed != 3 || freed != 260 {
+		t.Fatalf("removed=%d freed=%d; want (3, 260)", removed, freed)
+	}
+	assertGone(t, oldest)
+	assertGone(t, second)
+	assertGone(t, third)
+	assertExists(t, newest)
+}
+
+// 同 ModTime：按路径字典序先淘汰较小路径，保证顺序确定性。
+// 总量 300，上限 250，目标 200：同龄的 a.jpg（路径较小）先删，删完剩 200 即停。
+func TestPruneCacheSameModTimeBreaksTieByPath(t *testing.T) {
+	dir := t.TempDir()
+	base := time.Date(2024, 1, 1, 0, 0, 0, 0, time.UTC)
+	sameA := filepath.Join(dir, "volA", "a.jpg")
+	sameB := filepath.Join(dir, "volB", "b.jpg")
+	newest := filepath.Join(dir, "volA", "newest.jpg")
+	writeSizedForTest(t, sameA, 100, base)
+	writeSizedForTest(t, sameB, 100, base)
+	writeSizedForTest(t, newest, 100, base.Add(time.Hour))
+
+	removed, freed := PruneCache(dir, 250)
+	if removed != 1 || freed != 100 {
+		t.Fatalf("removed=%d freed=%d; want (1, 100)", removed, freed)
+	}
+	assertGone(t, sameA)
+	assertExists(t, sameB)
+	assertExists(t, newest)
+}
+
+// 目录不存在：安全返回 (0, 0)。
+func TestPruneCacheNonexistentDir(t *testing.T) {
+	removed, freed := PruneCache(filepath.Join(t.TempDir(), "nope"), 1024)
+	if removed != 0 || freed != 0 {
+		t.Fatalf("removed=%d freed=%d; want (0, 0)", removed, freed)
+	}
+}
+
+// maybePruneThumbs 节流：10 分钟内第二次调用不更新上次清理时间。
+func TestMaybePruneThumbsThrottles(t *testing.T) {
+	dir := filepath.Clean(t.TempDir())
+	writeFileForTest(t, filepath.Join(dir, "volA", "a.jpg"), "x")
+	defer func() {
+		pruneMu.Lock()
+		delete(lastPruneTimes, dir)
+		pruneMu.Unlock()
+	}()
+
+	maybePruneThumbs(dir)
+	pruneMu.Lock()
+	first, ok := lastPruneTimes[dir]
+	pruneMu.Unlock()
+	if !ok || first.IsZero() {
+		t.Fatal("首次调用应记录清理时间")
+	}
+	maybePruneThumbs(dir)
+	pruneMu.Lock()
+	second := lastPruneTimes[dir]
+	pruneMu.Unlock()
+	if !second.Equal(first) {
+		t.Fatalf("节流窗口内不应重复触发: first=%v second=%v", first, second)
 	}
 }
 

@@ -101,6 +101,7 @@ func handleAPIPoster(dir string) http.HandlerFunc {
 			replyJSONError(w, http.StatusInternalServerError, i18n.T("err.http_bad_request"))
 			return
 		}
+		maybePruneThumbs(dir)
 		replyJSON(w, http.StatusOK, map[string]bool{"ok": true})
 	}
 }
