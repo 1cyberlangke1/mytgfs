@@ -10,6 +10,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"github.com/gotd/td/tg"
 	"github.com/wailsapp/wails/v3/pkg/application"
 	"github.com/wailsapp/wails/v3/pkg/events"
 	"mytgfs/internal/app"
@@ -107,21 +108,26 @@ func Run(opts Options) error {
 
 	// 单实例锁：第二个实例启动时唤起已有窗口后自行退出；CLI 子命令不经过这里
 	var win *application.WebviewWindow
+	// winVisible/dirtyHidden 是隐藏窗口的推送门控：窗口隐藏时不再 Emit，
+	// 只记脏标记，重新显示时补推一次（避免后台 WebView2 不断 eval 堆积）
+	var winVisible atomic.Bool
+	var dirtyHidden atomic.Bool
+	winVisible.Store(true) // 窗口选项未设 Hidden，初始即显示
+	var showWindow func()  // pushHub 创建后赋值；各唤起入口统一走它
 	var single *application.SingleInstanceOptions
 	if opts.SingleInstance {
 		single = &application.SingleInstanceOptions{
 			UniqueID: "com.mytgfs.tray",
 			OnSecondInstanceLaunch: func(application.SecondInstanceData) {
-				if win != nil {
-					win.Show()
-					win.Focus()
+				if showWindow != nil {
+					showWindow()
 				}
 			},
 		}
 	}
 	wailsOpts := shellOptions(assets)
 	wailsOpts.SingleInstance = single
-	wailsOpts.Windows = application.WindowsOptions{AdditionalBrowserArgs: e2eBrowserArgs()}
+	wailsOpts.Windows = application.WindowsOptions{AdditionalBrowserArgs: mergeWindowsBrowserArgs(e2eBrowserArgs())}
 	wailsApp := application.New(wailsOpts)
 	win = wailsApp.Window.NewWithOptions(application.WebviewWindowOptions{
 		Name:   "main",
@@ -130,9 +136,10 @@ func Run(opts Options) error {
 		Height: 760,
 		URL:    "/",
 	})
-	// 关窗只隐藏，托盘与后台同步继续运行
+	// 关窗只隐藏，托盘与后台同步继续运行；隐藏后推送只记脏标记不再 Emit
 	win.RegisterHook(events.Common.WindowClosing, func(e *application.WindowEvent) {
 		e.Cancel()
+		winVisible.Store(false)
 		win.Hide()
 	})
 	// 运行时就绪回调在 Hub 创建之前注册，用变量延迟绑定发布动作
@@ -148,8 +155,9 @@ func Run(opts Options) error {
 	if os.Getenv("MYTGFS_DEBUG_SHOW") != "" {
 		go func() {
 			time.Sleep(3 * time.Second)
-			win.Show()
-			win.Focus()
+			if showWindow != nil {
+				showWindow()
+			}
 		}()
 	}
 
@@ -189,9 +197,6 @@ func Run(opts Options) error {
 		chatID int64
 		// attached 表示该卷已接线并起过同步协程；由连接循环置位，面板只读
 		attached atomic.Bool
-		// netMu 保护 closePool：挂载协程写，清理协程读
-		netMu     sync.Mutex
-		closePool func()
 		// syncWG 等 attach 起的同步协程退出；清理协程统一等它
 		syncWG sync.WaitGroup
 		// ctx 是该卷的生命周期上下文，接线时传给同步协程
@@ -248,6 +253,14 @@ func Run(opts Options) error {
 	pushHub := push.NewHub(rootCtx)
 	defer pushHub.Close()
 	onRuntimeReady = func() { pushHub.Publish(push.TopicStatus) }
+	// showWindow 是所有唤起主窗口的统一入口：显示后若隐藏期有积压推送，补推一次状态
+	showWindow = func() {
+		win.Show()
+		win.Focus()
+		if gateOnShow(&winVisible, &dirtyHidden) {
+			pushHub.Publish(push.TopicStatus)
+		}
+	}
 
 	// 装配根复用：开卷与写频道头像都走同一套配置/会话
 	appRoot := app.New(cfg, app.Options{Push: pushHub, ConfigPath: cfgPath})
@@ -571,13 +584,6 @@ func Run(opts Options) error {
 			// attach 起的同步协程可能还在跑，先等它们放手再关索引
 			tv.syncWG.Wait()
 			_ = vf.Close()
-			tv.netMu.Lock()
-			closePool := tv.closePool
-			tv.closePool = nil
-			tv.netMu.Unlock()
-			if closePool != nil {
-				closePool()
-			}
 			reg.Delete(name)
 			mu.Lock()
 			delete(cancels, name)
@@ -588,19 +594,48 @@ func Run(opts Options) error {
 		return true
 	}
 
+	// 全进程共享一个 MTProto 连接池：惰性创建（首卷接线时），
+	// 各卷复用同一份 API，单卷卸载不关闭，进程退出时统一关
+	var sharedPoolMu sync.Mutex
+	var sharedAPI *tg.Client
+	var sharedClose func()
+	getSharedAPI := func() (*tg.Client, error) {
+		sharedPoolMu.Lock()
+		defer sharedPoolMu.Unlock()
+		if sharedAPI != nil {
+			return sharedAPI, nil
+		}
+		api, closePool, perr := client.PooledAPI(appRoot.Config().Mount.DownloadConnections())
+		if perr != nil {
+			return nil, perr
+		}
+		sharedAPI, sharedClose = api, closePool
+		return api, nil
+	}
+	closeSharedPool := func() {
+		sharedPoolMu.Lock()
+		defer sharedPoolMu.Unlock()
+		if sharedClose != nil {
+			sharedClose()
+			sharedClose = nil
+			sharedAPI = nil
+		}
+	}
+	defer closeSharedPool()
+
 	// attach 把已本地挂载的卷接到真实客户端，并起自动同步。
 	//
 	// 输入：tv 已挂载的卷
 	// 输出：true 表示接线成功
 	// 预期：proxy.Set 之后 Store 与 downloader 立即走网络；
-	// 每卷独占一个连接池，删卷时随卷关闭
+	// 连接池全卷共享，删卷不关池，进程退出时统一关闭
 	attach := func(tv *trayVolume) bool {
 		attachMu.Lock()
 		defer attachMu.Unlock()
 		if tv.attached.Load() {
 			return true
 		}
-		api, closePool, perr := client.PooledAPI(appRoot.Config().Mount.DownloadConnections())
+		api, perr := getSharedAPI()
 		if perr != nil {
 			lastMountErr = perr
 			logging.Warn("tray.volume.open_failed", perr, tv.name)
@@ -608,9 +643,6 @@ func Run(opts Options) error {
 			return false
 		}
 		tv.proxy.Set(api)
-		tv.netMu.Lock()
-		tv.closePool = closePool
-		tv.netMu.Unlock()
 		tv.differ = &tgsync.TelegramChannelDiffer{API: client.API(), ChannelID: tv.chatID}
 
 		// 负数表示默认关闭；协程仍然常驻，托盘菜单打开后下一轮即可同步
@@ -670,44 +702,6 @@ func Run(opts Options) error {
 	// 配置里启用而未挂载的 → mountOne 挂载；挂载了而配置里没有/停用的 → 停掉。
 	// 建卷/attach/删卷等一切配置变更都以调用它收尾；周期对账也让
 	// CLI 建卷、手编 config.toml 等外部改动自动被收编，不需要重启
-	// reconcileMu 串行化对账：菜单回调与周期对账可能同时进来，
-	// 并发 mountOne 会把同一个卷挂两次（两份队列抢同一个索引库）
-	var reconcileMu sync.Mutex
-	reconcileVolumes = func() {
-		reconcileMu.Lock()
-		defer reconcileMu.Unlock()
-		lastMountErr = nil
-		cur, err := config.Load(cfgPath)
-		if err != nil {
-			logging.Warn("log.volume_warn", err)
-			return
-		}
-		appRoot.SetConfig(cur)
-		mount, unmount := app.VolumeSync(cur.Volumes, reg.Names())
-		for _, v := range mount {
-			mountOne(v.Name, v.ChatID)
-		}
-		for _, name := range unmount {
-			tv, ok := reg.Get(name)
-			if !ok {
-				continue
-			}
-			tv.cancel() // 生命周期协程负责关索引、摘注册表、close(done)
-			<-tv.done
-		}
-		// 旧单卷形态：配置里没有 [[volumes]] 时用 telegram.channel_id 兜底
-		if len(cur.Volumes) == 0 && cur.Telegram.ChannelID != 0 && !isMounted(app.DefaultVolumeName) {
-			mountOne(app.DefaultVolumeName, cur.Telegram.ChannelID)
-		}
-		pushHub.Publish(push.TopicStatus)
-	}
-
-	// mountAll 对齐到最新配置（面板建卷/删卷、外部编辑都会被收编）。
-	mountAll := func() {
-		reconcileVolumes()
-	}
-	// 断点断片超过一天就清：Telegram 服务端临时区约一天过期，续不上的断点只会堆积
-	uploadcache.Sweep(datadir.Path("uploads"), 24*time.Hour)
 	// allMounted 判断配置里所有启用的卷是否都已挂载。
 	allMounted := func() bool {
 		cur := appRoot.Config()
@@ -721,6 +715,68 @@ func Run(opts Options) error {
 		}
 		return true
 	}
+	// reconcileMu 串行化对账：菜单回调与周期对账可能同时进来，
+	// 并发 mountOne 会把同一个卷挂两次（两份队列抢同一个索引库）
+	var reconcileMu sync.Mutex
+	// lastCfgSig/lastCfgLoaded 记录上次成功加载配置时的文件指纹（只在 reconcileMu 内读写）；
+	// 定时期对账靠它判断文件变没变，显式触发（建卷/删卷/挂载）则强制走完整对账
+	var lastCfgSig fileSig
+	var lastCfgLoaded bool
+	reconcileCore := func(force bool) {
+		reconcileMu.Lock()
+		defer reconcileMu.Unlock()
+		sig, sigErr := statFileSig(cfgPath)
+		if !force && shouldSkipTimedReconcile(lastCfgLoaded, sigErr == nil, lastCfgSig, sig, allMounted()) {
+			return
+		}
+		lastMountErr = nil
+		cur, err := config.Load(cfgPath)
+		if err != nil {
+			logging.Warn("log.volume_warn", err)
+			return
+		}
+		// 加载后再取一次指纹并落账：记录的应是刚加载到的那份文件状态
+		if after, aerr := statFileSig(cfgPath); aerr == nil {
+			sig = after
+		}
+		appRoot.SetConfig(cur)
+		lastCfgSig, lastCfgLoaded = sig, true
+		mount, unmount := app.VolumeSync(cur.Volumes, reg.Names())
+		changed := false
+		for _, v := range mount {
+			mountOne(v.Name, v.ChatID)
+			if isMounted(v.Name) {
+				changed = true
+			}
+		}
+		for _, name := range unmount {
+			tv, ok := reg.Get(name)
+			if !ok {
+				continue
+			}
+			tv.cancel() // 生命周期协程负责关索引、摘注册表、close(done)
+			<-tv.done
+			changed = true
+		}
+		// 旧单卷形态：配置里没有 [[volumes]] 时用 telegram.channel_id 兜底
+		if len(cur.Volumes) == 0 && cur.Telegram.ChannelID != 0 && !isMounted(app.DefaultVolumeName) {
+			mountOne(app.DefaultVolumeName, cur.Telegram.ChannelID)
+			changed = changed || isMounted(app.DefaultVolumeName)
+		}
+		// 本轮实际发生了挂载或卸载才推状态；定时期空转对账不再每轮空推
+		if changed {
+			pushHub.Publish(push.TopicStatus)
+		}
+	}
+	reconcileVolumes = func() { reconcileCore(true) }
+	reconcileTimed := func() { reconcileCore(false) }
+
+	// mountAll 对齐到最新配置（面板建卷/删卷、外部编辑都会被收编）。
+	mountAll := func() {
+		reconcileVolumes()
+	}
+	// 断点断片超过一天就清：Telegram 服务端临时区约一天过期，续不上的断点只会堆积
+	uploadcache.Sweep(datadir.Path("uploads"), 24*time.Hour)
 	// allAttached 判断运行时账本里的卷是否都已接线。
 	//
 	// 输入：无
@@ -809,8 +865,7 @@ func Run(opts Options) error {
 	// ---- 托盘菜单 ----
 	// 开关项已移入面板设置；托盘只保留状态、转卷快捷入口与退出。
 	openVolume := func(name string) {
-		win.Show()
-		win.Focus()
+		showWindow()
 		win.SetURL(volumeURL(name))
 	}
 	buildMenu := func() *application.Menu {
@@ -840,8 +895,7 @@ func Run(opts Options) error {
 
 		menu.AddSeparator()
 		menu.Add(i18n.T("tray.menu.open")).OnClick(func(*application.Context) {
-			win.Show()
-			win.Focus()
+			showWindow()
 		})
 		menu.AddSeparator()
 		menu.Add(i18n.T("tray.menu.quit")).OnClick(func(*application.Context) {
@@ -854,27 +908,38 @@ func Run(opts Options) error {
 		return menu
 	}
 	rebuildMenu = func() {
-		uiUpdate(func() { sysTray.SetMenu(buildMenu()) })
+		uiUpdate(func() {
+			// 先把新菜单交给托盘，再销毁旧菜单释放原生句柄；
+			// 同一对象（如状态行 mutate 走 setState）不销毁
+			old := trayMenu
+			next := buildMenu()
+			sysTray.SetMenu(next)
+			if old != nil && old != next {
+				old.Destroy()
+			}
+		})
 	}
 
 	sysTray.SetMenu(buildMenu())
 	sysTray.OnClick(func() {
-		win.Show()
-		win.Focus()
+		showWindow()
 	})
 
-	// 定期从配置文件对账：CLI 建卷、手编 config.toml 的外部改动自动被收编
+	// 定期从配置文件对账：CLI 建卷、手编 config.toml 的外部改动自动被收编；
+	// ticker 只在循环外建一次（Stop 释放），本轮走指纹跳过判定，文件没变不读盘不空推
 	wg.Go(func() {
 		interval := SyncInterval(appRoot.Config().Mount.SyncSeconds)
 		if interval <= 0 {
 			interval = SyncInterval(0)
 		}
+		ticker := time.NewTicker(interval)
+		defer ticker.Stop()
 		for {
 			select {
 			case <-rootCtx.Done():
 				return
-			case <-time.Tick(interval):
-				reconcileVolumes()
+			case <-ticker.C:
+				reconcileTimed()
 			}
 		}
 	})
@@ -901,8 +966,9 @@ func Run(opts Options) error {
 		stateMu.Unlock()
 		lines := []string{st}
 		for _, v := range reg.Snapshot() {
-			children, lerr := v.idx.Children(rootCtx, 0)
-			if lerr != nil {
+			// 只取文件条数：用 COUNT(*) 聚合，避免为一个 len 分配整层节点切片
+			files, ferr := v.idx.CountFiles(rootCtx)
+			if ferr != nil {
 				continue
 			}
 			used, uerr := v.idx.Used(rootCtx)
@@ -912,15 +978,16 @@ func Run(opts Options) error {
 				used = -1
 			}
 			if used < 0 {
-				lines = append(lines, fmt.Sprintf(i18n.T("tray.tip.vol_unknown"), v.name, len(children)))
+				lines = append(lines, fmt.Sprintf(i18n.T("tray.tip.vol_unknown"), v.name, files))
 			} else {
-				lines = append(lines, fmt.Sprintf(i18n.T("tray.tip.vol"), v.name, len(children), humanBytes(used)))
+				lines = append(lines, fmt.Sprintf(i18n.T("tray.tip.vol"), v.name, files, humanBytes(used)))
 			}
 		}
 		usage, usageAt = lines, time.Now()
 		return usage
 	}
-	tooltipText := func() string {
+	// tooltipText 返回悬浮提示文本与当前是否有活跃上传/下载（供采样循环调频）
+	tooltipText := func() (string, bool) {
 		tipMu.Lock()
 		defer tipMu.Unlock()
 		lines := append([]string(nil), usageLines()...)
@@ -986,21 +1053,30 @@ func Run(opts Options) error {
 		if len(parts) > 0 {
 			lines = append(lines, strings.Join(parts, " · "))
 		}
-		return clampTooltip(lines, 127)
+		return clampTooltip(lines, 127), len(active) > 0 || downloads > 0
 	}
 	wg.Go(func() {
-		tick := time.Tick(time.Second)
+		// 自适应采样：有活跃上传/下载时 1 秒一轮，空闲 10 秒一轮，
+		// 用 Reset 切换间隔，避免 time.Tick 的固定 1 秒空转唤醒
+		interval := tooltipInterval(false)
+		ticker := time.NewTicker(interval)
+		defer ticker.Stop()
 		last := ""
 		for {
-			if text := tooltipText(); text != last {
+			text, active := tooltipText()
+			if text != last {
 				last = text
 				tip := text
 				uiUpdate(func() { sysTray.SetTooltip(tip) })
 			}
+			if want := tooltipInterval(active); want != interval {
+				interval = want
+				ticker.Reset(interval)
+			}
 			select {
 			case <-rootCtx.Done():
 				return
-			case <-tick:
+			case <-ticker.C:
 			}
 		}
 	})
@@ -1008,7 +1084,8 @@ func Run(opts Options) error {
 	// 主循环起来之后才能安全操作窗口与托盘对象
 	wailsApp.Event.OnApplicationEvent(events.Common.ApplicationStarted, func(*application.ApplicationEvent) {
 		ready.Store(true)
-		sysTray.SetTooltip(tooltipText())
+		tip, _ := tooltipText()
+		sysTray.SetTooltip(tip)
 	})
 
 	// 先把配置里的卷按本地索引挂起来：面板首帧就有数据，不等 Telegram 建连。
@@ -1021,7 +1098,11 @@ func Run(opts Options) error {
 	// 桌面传输通道：Hub 统一扇出，这里只把主题翻成 Wails 原生事件名。
 	// 网页版在同一个 Hub 上注册 SSE 订阅者，两端共用一份契约。
 	unsubscribe := pushHub.Subscribe(func(topic string) {
-		wailsApp.Event.Emit(push.DesktopEvent(topic))
+		// 窗口隐藏时不 Emit（只记脏标记），避免不断 eval 唤醒 WebView2；
+		// 重新显示时 showWindow 补推一次状态即可对齐
+		if gateEmit(&winVisible, &dirtyHidden) {
+			wailsApp.Event.Emit(push.DesktopEvent(topic))
+		}
 	})
 	defer unsubscribe()
 
