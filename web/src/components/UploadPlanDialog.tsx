@@ -76,18 +76,41 @@ function zoomStyle(rect: DOMRect): React.CSSProperties {
  */
 function PlanThumb({ file, onPreview }: { file: File; onPreview: (preview: ThumbPreview | null) => void }) {
   const isImage = inferFileCategory(file.name, false) === 'image';
+  const [inView, setInView] = useState(() => typeof IntersectionObserver === 'undefined');
   const [url, setUrl] = useState('');
   const cellRef = useRef<HTMLSpanElement>(null);
 
   useEffect(() => {
     if (!isImage) {
+      setInView(false);
+      return;
+    }
+    if (typeof IntersectionObserver === 'undefined') {
+      setInView(true);
+      return;
+    }
+    const el = cellRef.current;
+    if (!el) return;
+    const observer = new IntersectionObserver(
+      (entries) => {
+        const entry = entries[0];
+        if (entry) setInView(entry.isIntersecting);
+      },
+      { rootMargin: '100px' }
+    );
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, [isImage]);
+
+  useEffect(() => {
+    if (!isImage || !inView) {
       setUrl('');
       return;
     }
     const next = URL.createObjectURL(file);
     setUrl(next);
     return () => URL.revokeObjectURL(next);
-  }, [file, isImage]);
+  }, [file, isImage, inView]);
 
   // 悬停或键盘聚焦时把格子和对象地址交给父组件，由它画放大预览
   const show = () => {
@@ -107,7 +130,11 @@ function PlanThumb({ file, onPreview }: { file: File; onPreview: (preview: Thumb
       onBlur={() => onPreview(null)}
       className="grid h-10 w-10 shrink-0 place-items-center overflow-hidden rounded-lg border border-zinc-200 bg-zinc-100 transition-colors hover:border-[#007AFF]/60 focus-visible:border-[#007AFF] dark:border-zinc-700 dark:bg-zinc-800"
     >
-      {url ? <img src={url} alt="" className="h-full w-full object-cover" /> : <FileIcon className="h-4 w-4 text-zinc-400 dark:text-zinc-500" aria-hidden="true" />}
+      {url ? (
+        <img src={url} alt="" decoding="async" className="h-full w-full object-cover" />
+      ) : (
+        <FileIcon className="h-4 w-4 text-zinc-400 dark:text-zinc-500" aria-hidden="true" />
+      )}
     </span>
   );
 }

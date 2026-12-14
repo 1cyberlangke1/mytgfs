@@ -106,7 +106,7 @@ export default function App() {
     notifyError: () => pushToast(t.files.dropReadFailed, 'error'),
   });
 
-  const summary = computeOverviewSummary(volumes, files);
+  const summary = useMemo(() => computeOverviewSummary(volumes, files), [volumes, files]);
   const viewSpring = useInterruptibleViewSpring(activeTab);
   const { handleCreateFolder, handleRenameMoveItem, handleBatchMoveItems, handleDeleteItems } = useFileActions({
     files, t, locale, pushToast, dismissToast, reloadFiles,
@@ -249,6 +249,7 @@ export default function App() {
                   locale={locale}
                   volumes={volumes}
                   files={files}
+                  summary={summary}
                   transfers={transfers}
                   activeVolumeId={activeVolumeId}
                   onSelectVolumeAndBrowse={(volId) => {
@@ -361,26 +362,30 @@ export default function App() {
       />
 
       <Suspense fallback={null}>
-        <FilePreviewModal
-          file={previewFile}
-          allFiles={files}
-          t={t}
-          locale={locale}
-          onClose={() => setPreviewFile(null)}
-          onDownload={startFileDownload}
-          canDownload={platformCaps.downloads}
-        />
+        {previewFile && (
+          <FilePreviewModal
+            file={previewFile}
+            allFiles={files}
+            t={t}
+            locale={locale}
+            onClose={() => setPreviewFile(null)}
+            onDownload={startFileDownload}
+            canDownload={platformCaps.downloads}
+          />
+        )}
         {/* 下载页本地预览：媒体源指向 /api/downloads/file，主按钮交给系统默认程序 */}
-        <FilePreviewModal
-          file={downloadedPreview}
-          allFiles={[]}
-          t={t}
-          locale={locale}
-          onClose={() => setLocalPreview(null)}
-          onDownload={(f) => void openFile(f.name)}
-          streamOverride={localPreview ? localFileURL(localPreview.name) : undefined}
-          actionLabel={t.downloads.openBtn}
-        />
+        {downloadedPreview && (
+          <FilePreviewModal
+            file={downloadedPreview}
+            allFiles={[]}
+            t={t}
+            locale={locale}
+            onClose={() => setLocalPreview(null)}
+            onDownload={(f) => void openFile(f.name)}
+            streamOverride={localPreview ? localFileURL(localPreview.name) : undefined}
+            actionLabel={t.downloads.openBtn}
+          />
+        )}
       </Suspense>
 
       {/* 上传前清单：确认之前不发任何请求，移除的文件直接作废 */}

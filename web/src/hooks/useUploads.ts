@@ -209,10 +209,10 @@ export function useUploads(p: {
         transferredBytes: res.job > 0 ? 0 : task.size,
         speedBps: 0,
       });
-      // 视频封面放在「完成」之后：生成封面要解码，放前面会让界面停在 100% 却仍显示上传中
+      // 视频封面放在「完成」之后：优先复用 uploadFile 已抽过的帧，避免二次全量解码
       if (file.type.startsWith('video/')) {
         try {
-          const poster = await makeVideoPoster(file);
+          const poster = res.thumb ?? (await makeVideoPoster(file));
           if (poster) await uploadPoster(input.volumeId, res.path, poster);
         } catch {
           // 浏览器不支持解码该视频时保持 Telegram 缩略图或占位图
@@ -420,6 +420,7 @@ export function useUploads(p: {
     const input = uploadInputs.current.get(taskId);
     if (input?.sessionId) void discardUpload(input.sessionId);
     uploadInputs.current.delete(taskId);
+    uploadSpeed.current.delete(taskId);
     uploadQueue.current = uploadQueue.current.filter((id) => id !== taskId);
     setUploadTasks((prev) => prev.filter((tr) => tr.id !== taskId));
   };

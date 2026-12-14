@@ -75,6 +75,10 @@ export function useDownloads(p: {
   const [downloads, setDownloads] = useState<DownloadItem[]>([]);
   const [downloadTasks, setDownloadTasks] = useState<DownloadTask[]>([]);
   const [downloadsDir, setDownloadsDir] = useState('');
+  const tRef = useRef(t);
+  tRef.current = t;
+  const localeRef = useRef(locale);
+  localeRef.current = locale;
 
   const reloadDownloads = useCallback(async () => {
     if (!platformCaps.downloads) return;
@@ -85,28 +89,31 @@ export function useDownloads(p: {
       setDownloadsDir(res.dir ?? '');
       clearProblem('downloads');
     } catch (err) {
-      setProblem('downloads', interpolate(t.errors.downloads, { message: errText(err) }, locale));
+      setProblem('downloads', interpolate(tRef.current.errors.downloads, { message: errText(err) }, localeRef.current));
     }
-  }, [clearProblem, locale, setProblem, t]);
+  }, [clearProblem, setProblem]);
 
   // 切到下载页时拉一次，避免在其它页面反复扫磁盘
   useEffect(() => {
     if (activeTab === 'downloads') void reloadDownloads();
   }, [activeTab, reloadDownloads]);
 
-  const startFileDownload = (file: FileItem) => {
-    void withFeedback(
-      interpolate(t.downloads.starting, { name: file.name }, locale),
-      interpolate(t.downloads.startedToast, { name: file.name }, locale),
-      async () => {
-        const res = await startDownload(file.volumeId, file.id);
-        setDownloadTasks((prev) => [...prev.filter((item) => item.id !== res.task.id), res.task]);
-        await reloadDownloads();
-      },
-      pushToast,
-      dismissToast
-    ).catch(() => undefined);
-  };
+  const startFileDownload = useCallback(
+    (file: FileItem) => {
+      void withFeedback(
+        interpolate(tRef.current.downloads.starting, { name: file.name }, localeRef.current),
+        interpolate(tRef.current.downloads.startedToast, { name: file.name }, localeRef.current),
+        async () => {
+          const res = await startDownload(file.volumeId, file.id);
+          setDownloadTasks((prev) => [...prev.filter((item) => item.id !== res.task.id), res.task]);
+          await reloadDownloads();
+        },
+        pushToast,
+        dismissToast
+      ).catch(() => undefined);
+    },
+    [dismissToast, pushToast, reloadDownloads]
+  );
 
   const controlTask = (id: string, action: 'pause' | 'resume' | 'cancel') => {
     const call = action === 'pause' ? pauseDownload(id) : action === 'resume' ? resumeDownload(id) : cancelDownload(id);
@@ -189,16 +196,23 @@ export function useFileActions(p: {
   reloadFiles: (names?: string[]) => Promise<void>;
 }) {
   const { files, t, locale, pushToast, dismissToast, reloadFiles } = p;
+  const filesRef = useRef(files);
+  filesRef.current = files;
+  const tRef = useRef(t);
+  tRef.current = t;
+  const localeRef = useRef(locale);
+  localeRef.current = locale;
 
   // groupByVolume 按条目所属卷分组，避免批量操作只认第一条的卷
-  const groupByVolume = (itemIds: string[]) => {
+  const groupByVolume = useCallback((itemIds: string[]) => {
     const byVol = new Map<string, string[]>();
+    const curFiles = filesRef.current;
     for (const id of itemIds) {
-      const vol = files.find((f) => f.id === id)?.volumeId;
+      const vol = curFiles.find((f) => f.id === id)?.volumeId;
       if (vol) byVol.set(vol, [...(byVol.get(vol) ?? []), id]);
     }
     return byVol;
-  };
+  }, []);
 
   const handleCreateFolder = (volumeId: string, parentId: string | null, name: string) => {
     void withFeedback(
@@ -229,23 +243,26 @@ export function useFileActions(p: {
     ).catch(() => undefined);
   };
 
-  const handleBatchMoveItems = (itemIds: string[], targetParentId: string | null) => {
-    const byVol = groupByVolume(itemIds);
-    if (byVol.size === 0) {
-      void reloadFiles();
-      return pushToast(t.files.itemMissingToast, 'error');
-    }
-    void withFeedback(
-      t.files.savingChange,
-      t.files.itemMovedRenamedToast,
-      async () => {
-        await Promise.all(Array.from(byVol.entries()).map(([vol, ids]) => moveItems(vol, ids, targetParentId || '/')));
-        await reloadFiles([...byVol.keys()]);
-      },
-      pushToast,
-      dismissToast
-    ).catch(() => undefined);
-  };
+  const handleBatchMoveItems = useCallback(
+    (itemIds: string[], targetParentId: string | null) => {
+      const byVol = groupByVolume(itemIds);
+      if (byVol.size === 0) {
+        void reloadFiles();
+        return pushToast(tRef.current.files.itemMissingToast, 'error');
+      }
+      void withFeedback(
+        tRef.current.files.savingChange,
+        tRef.current.files.itemMovedRenamedToast,
+        async () => {
+          await Promise.all(Array.from(byVol.entries()).map(([vol, ids]) => moveItems(vol, ids, targetParentId || '/')));
+          await reloadFiles([...byVol.keys()]);
+        },
+        pushToast,
+        dismissToast
+      ).catch(() => undefined);
+    },
+    [dismissToast, groupByVolume, pushToast, reloadFiles]
+  );
 
   const handleDeleteItems = (itemIds: string[]) => {
     const byVol = groupByVolume(itemIds);

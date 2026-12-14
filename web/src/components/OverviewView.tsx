@@ -1,4 +1,4 @@
-import React, { useRef, useState } from 'react';
+import React, { useMemo, useRef, useState } from 'react';
 import {
   ArrowDownToLine,
   ArrowUpFromLine,
@@ -12,7 +12,7 @@ import {
   RotateCw,
   X,
 } from 'lucide-react';
-import { AnimatePresence, motion } from 'motion/react';
+import { motion } from 'motion/react';
 import { coverURL } from '../api';
 import type { FileCategory, FileItem, Locale, TransferTask, VolumeInfo } from '../types';
 import {
@@ -24,13 +24,14 @@ import {
 import { formatNumber, formatPercent, formatPlural, interpolate, type Translations } from '../utils/i18n';
 import { BrandEmblemSvg, RichFileTypeEmblem } from './VisualAssets';
 import { CoverDialog } from './CoverDialog';
-import { Button, IOS_SOFT_SPRING, IOS_SPRING } from './ui';
+import { Button, IOS_SPRING, PlainButton } from './ui';
 
 interface OverviewViewProps {
   t: Translations;
   locale: Locale;
   volumes: VolumeInfo[];
   files: FileItem[];
+  summary?: ReturnType<typeof computeOverviewSummary>;
   transfers: TransferTask[];
   activeVolumeId: string;
   onSelectVolumeAndBrowse: (volumeId: string) => void;
@@ -65,7 +66,7 @@ export const OverviewView: React.FC<OverviewViewProps> = (p) => {
   const [coverTarget, setCoverTarget] = useState<VolumeInfo | null>(null);
   const [coverBusy, setCoverBusy] = useState(false);
 
-  const summary = computeOverviewSummary(volumes, files);
+  const summary = useMemo(() => p.summary ?? computeOverviewSummary(volumes, files), [p.summary, volumes, files]);
   const targetVolumeId = volumes.find((v) => v.id === activeVolumeId)?.id || volumes[0]?.id || '';
   const uploadBatch = summarizeUploadBatch(transfers);
   const uploadPct =
@@ -140,14 +141,12 @@ export const OverviewView: React.FC<OverviewViewProps> = (p) => {
           </div>
         ) : (
           <div className="stagger grid grid-cols-1 min-[520px]:grid-cols-2 xl:grid-cols-3 gap-4">
-            {summary.perVolume.map(({ volume, fileCount, folderCount, totalBytes, sharePct = 0 }) => {
+            {summary.perVolume.map(({ volume, fileCount, folderCount, totalBytes, categoryBytes, sharePct = 0 }) => {
               const isSelected = volume.id === activeVolumeId;
-              // 卷内文件类型占比：分母是本卷总字节，只画有内容的类型
-              const catTotals = (['archive', 'video', 'audio', 'image', 'pdf'] as FileCategory[])
+              // 卷内文件类型占比：复用单遍汇总结果，包含 document 分类，只画有内容的类型
+              const catTotals = (['archive', 'video', 'audio', 'image', 'pdf', 'document'] as const)
                 .map((cat) => {
-                  const bytes = files
-                    .filter((f) => f.volumeId === volume.id && !f.isDir && f.category === cat)
-                    .reduce((acc, f) => acc + f.size, 0);
+                  const bytes = categoryBytes[cat] ?? 0;
                   return { cat, bytes, pct: (bytes / Math.max(1, totalBytes)) * 100 };
                 })
                 .filter((seg) => seg.bytes > 0);
@@ -281,197 +280,18 @@ export const OverviewView: React.FC<OverviewViewProps> = (p) => {
           </div>
         ) : (
           <div className="surface-card rounded-2xl divide-y divide-zinc-200/80 dark:divide-zinc-800/80 overflow-hidden">
-            <AnimatePresence initial={false}>
-              {transfers.map((task) => {
-                const unknownSize = task.size === 0;
-                const pct = unknownSize ? 0 : Math.min(100, Math.round((task.transferredBytes / task.size) * 100));
-                const opKind = task.opKind ?? task.direction;
-                const kindLabel = t.overview.queueKind[opKind] ?? '';
-                const stateLabel =
-                  task.state === 'transferring'
-                    ? opKind === 'download'
-                      ? t.overview.transferDownloading
-                      : opKind === 'upload'
-                        ? t.overview.transferUploading
-                        : t.overview.queueRunning
-                    : task.state === 'queued'
-                      ? t.overview.transferQueued
-                      : task.state === 'paused'
-                        ? t.overview.transferPaused
-                        : task.state === 'cancelled'
-                          ? t.overview.transferCancelled
-                          : task.state === 'completed'
-                            ? t.overview.transferCompleted
-                            : t.overview.transferFailed;
-                const isQueue = task.id.startsWith('q-');
-
-                return (
-                  <motion.div
-                    key={task.id}
-                    layout
-                    data-queue-state={task.state}
-                    data-queue-kind={opKind}
-                    initial={{ opacity: 0, y: 8 }}
-                    animate={{ opacity: 1, y: 0 }}
-                    exit={{ opacity: 0, height: 0 }}
-                    transition={IOS_SOFT_SPRING}
-                    className="p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-4 hover:bg-zinc-50/60 dark:hover:bg-white/[0.015] transition-colors"
-                  >
-                    <div className="flex items-start gap-3 min-w-0 flex-1">
-                      <RichFileTypeEmblem category={task.category || 'archive'} size="sm" />
-                      <div className="min-w-0 flex-1 space-y-1.5">
-                        <div className="flex items-center gap-2">
-                          {task.direction === 'upload' ? (
-                            <ArrowUpFromLine className="w-3.5 h-3.5 text-[#007AFF] dark:text-[#0A84FF] shrink-0" />
-                          ) : (
-                            <ArrowDownToLine className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400 shrink-0" />
-                          )}
-                          <span dir="ltr" className="text-sm font-medium text-zinc-900 dark:text-zinc-100 truncate">
-                            {task.fileName}
-                          </span>
-                        </div>
-
-                        <div className="flex flex-wrap items-center gap-2 text-xs font-mono tabular-nums text-zinc-500 dark:text-zinc-400">
-                          {kindLabel && (
-                            <span className="px-2 py-0.5 rounded-full bg-zinc-100 dark:bg-zinc-800 text-[10px] font-sans font-medium text-zinc-600 dark:text-zinc-300">
-                              {kindLabel}
-                            </span>
-                          )}
-                          {task.direction === 'upload' && task.phase && (
-                            <span className="px-2 py-0.5 rounded-full bg-zinc-100 dark:bg-zinc-800 text-[10px] font-sans font-medium text-zinc-600 dark:text-zinc-300">
-                              {task.phase === 'local' ? t.overview.phaseLocal : t.overview.phaseRemote}
-                            </span>
-                          )}
-                          <span
-                            className={
-                              task.state === 'completed'
-                                ? 'text-emerald-600 dark:text-emerald-400 font-medium'
-                                : task.state === 'failed'
-                                  ? 'text-red-600 dark:text-red-400 font-medium'
-                                  : task.state === 'transferring'
-                                    ? 'text-[#007AFF] dark:text-[#0A84FF] font-medium'
-                                    : task.state === 'cancelled'
-                                      ? 'text-zinc-500 dark:text-zinc-400'
-                                      : ''
-                            }
-                          >
-                            {stateLabel}
-                          </span>
-                          <span aria-hidden="true">·</span>
-                          <span dir="ltr">
-                            {unknownSize
-                              ? '—'
-                              : `${formatBytes(task.transferredBytes, 2, locale)} / ${formatBytes(task.size, 2, locale)} (${formatPercent(pct, locale)})`}
-                          </span>
-                          {task.isChunkedResume && (
-                            <>
-                              <span aria-hidden="true">·</span>
-                              <span>
-                                {t.overview.chunkedResumeTag} ({formatNumber(task.currentChunk, locale)}/{formatNumber(task.totalChunks, locale)})
-                              </span>
-                            </>
-                          )}
-                          {task.state === 'transferring' && task.speedBps > 0 && (
-                            <>
-                              <span aria-hidden="true">·</span>
-                              <span dir="ltr">{formatBytes(task.speedBps, 1, locale)}/s</span>
-                            </>
-                          )}
-                        </div>
-
-                        {/* 失败原因必须留在界面上，否则用户只看到「失败」不知道怎么办 */}
-                        {task.state === 'failed' && task.errorMessage && (
-                          <p className="text-[11px] leading-relaxed text-red-600 dark:text-red-400 break-words">{task.errorMessage}</p>
-                        )}
-
-                        {!unknownSize && (
-                          <div
-                            role="progressbar"
-                            aria-valuemin={0}
-                            aria-valuemax={100}
-                            aria-valuenow={Math.round(pct)}
-                            aria-label={task.fileName}
-                            className="w-full h-1.5 rounded-full bg-zinc-200/80 dark:bg-zinc-800 overflow-hidden"
-                          >
-                            <div
-                              className={`h-full transition-transform duration-200 origin-left ${
-                                task.state === 'completed'
-                                  ? 'bg-emerald-500'
-                                  : task.state === 'failed'
-                                    ? 'bg-red-500'
-                                    : task.state === 'paused'
-                                      ? 'bg-amber-500'
-                                      : task.state === 'cancelled'
-                                        ? 'bg-zinc-400 dark:bg-zinc-600'
-                                        : 'bg-[#007AFF] dark:bg-[#0A84FF]'
-                              }`}
-                              style={{ transform: `scaleX(${pct / 100})` }}
-                            />
-                          </div>
-                        )}
-                      </div>
-                    </div>
-
-                    <div className="flex items-center gap-1.5 shrink-0">
-                      {!isQueue && task.direction === 'upload' && task.state === 'failed' && (
-                        <Button type="button" variant="outline" size="sm" onClick={() => p.onRetryTransfer(task.id)} aria-label={`${t.overview.retryBtn} ${task.fileName}`}>
-                          <RotateCw className="w-3.5 h-3.5" />
-                          <span>{t.overview.retryBtn}</span>
-                        </Button>
-                      )}
-                      {!isQueue && task.direction === 'upload' && (task.state === 'transferring' || task.state === 'paused' || task.state === 'queued') && (
-                        <Button
-                          type="button"
-                          variant="outline"
-                          size="sm"
-                          onClick={() => p.onToggleTransferPause(task.id)}
-                          aria-label={`${task.state === 'transferring' ? t.overview.pauseBtn : t.overview.resumeBtn} ${task.fileName}`}
-                        >
-                          {task.state === 'transferring' ? (
-                            <>
-                              <Pause className="w-3.5 h-3.5" />
-                              <span>{t.overview.pauseBtn}</span>
-                            </>
-                          ) : (
-                            <>
-                              <Play className="w-3.5 h-3.5" />
-                              <span>{t.overview.resumeBtn}</span>
-                            </>
-                          )}
-                        </Button>
-                      )}
-                      {/* 服务端队列任务：排队中/执行中给「取消」；本地任务只有上传能取消 */}
-                      {isQueue
-                        ? (task.state === 'queued' || task.state === 'transferring') && (
-                            <Button
-                              type="button"
-                              variant="ghost"
-                              size="icon"
-                              onClick={() => p.onCancelQueueJob(task)}
-                              data-testid="queue-cancel"
-                              aria-label={`${t.overview.cancelBtn} ${task.fileName}`}
-                              className="text-zinc-400 hover:text-red-600 dark:hover:text-red-400"
-                            >
-                              <X className="w-4 h-4" />
-                            </Button>
-                          )
-                        : task.direction !== 'download' && (
-                            <Button
-                              type="button"
-                              variant="ghost"
-                              size="icon"
-                              onClick={() => p.onCancelTransfer(task.id)}
-                              aria-label={`${t.overview.cancelBtn} ${task.fileName}`}
-                              className="text-zinc-400 hover:text-red-600 dark:hover:text-red-400"
-                            >
-                              <X className="w-4 h-4" />
-                            </Button>
-                          )}
-                    </div>
-                  </motion.div>
-                );
-              })}
-            </AnimatePresence>
+            {transfers.map((task) => (
+              <TransferRow
+                key={task.id}
+                task={task}
+                t={t}
+                locale={locale}
+                onRetryTransfer={p.onRetryTransfer}
+                onToggleTransferPause={p.onToggleTransferPause}
+                onCancelQueueJob={p.onCancelQueueJob}
+                onCancelTransfer={p.onCancelTransfer}
+              />
+            ))}
           </div>
         )}
       </section>
@@ -519,3 +339,206 @@ export const OverviewView: React.FC<OverviewViewProps> = (p) => {
     </div>
   );
 };
+
+interface TransferRowProps {
+  task: TransferTask;
+  t: Translations;
+  locale: Locale;
+  onRetryTransfer: (taskId: string) => void;
+  onToggleTransferPause: (taskId: string) => void;
+  onCancelQueueJob: (task: TransferTask) => void;
+  onCancelTransfer: (taskId: string) => void;
+}
+
+const OUTLINE_PLAIN_BTN =
+  'h-8 w-auto px-2.5 rounded-lg border border-zinc-200/90 bg-white/90 text-zinc-700 shadow-2xs hover:bg-zinc-50 hover:text-zinc-950 active:bg-zinc-100 dark:border-zinc-800 dark:bg-zinc-900/70 dark:text-zinc-200 dark:hover:bg-zinc-800/80 dark:hover:text-white';
+
+const TransferRow = React.memo(function TransferRow({
+  task,
+  t,
+  locale,
+  onRetryTransfer,
+  onToggleTransferPause,
+  onCancelQueueJob,
+  onCancelTransfer,
+}: TransferRowProps) {
+  const unknownSize = task.size === 0;
+  const pct = unknownSize ? 0 : Math.min(100, Math.round((task.transferredBytes / task.size) * 100));
+  const opKind = task.opKind ?? task.direction;
+  const kindLabel = t.overview.queueKind[opKind] ?? '';
+  const stateLabel =
+    task.state === 'transferring'
+      ? opKind === 'download'
+        ? t.overview.transferDownloading
+        : opKind === 'upload'
+          ? t.overview.transferUploading
+          : t.overview.queueRunning
+      : task.state === 'queued'
+        ? t.overview.transferQueued
+        : task.state === 'paused'
+          ? t.overview.transferPaused
+          : task.state === 'cancelled'
+            ? t.overview.transferCancelled
+            : task.state === 'completed'
+              ? t.overview.transferCompleted
+              : t.overview.transferFailed;
+  const isQueue = task.id.startsWith('q-');
+
+  return (
+    <div
+      data-queue-state={task.state}
+      data-queue-kind={opKind}
+      className="p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-4 hover:bg-zinc-50/60 dark:hover:bg-white/[0.015] transition-colors"
+    >
+      <div className="flex items-start gap-3 min-w-0 flex-1">
+        <RichFileTypeEmblem category={task.category || 'archive'} size="sm" />
+        <div className="min-w-0 flex-1 space-y-1.5">
+          <div className="flex items-center gap-2">
+            {task.direction === 'upload' ? (
+              <ArrowUpFromLine className="w-3.5 h-3.5 text-[#007AFF] dark:text-[#0A84FF] shrink-0" />
+            ) : (
+              <ArrowDownToLine className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400 shrink-0" />
+            )}
+            <span dir="ltr" className="text-sm font-medium text-zinc-900 dark:text-zinc-100 truncate">
+              {task.fileName}
+            </span>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2 text-xs font-mono tabular-nums text-zinc-500 dark:text-zinc-400">
+            {kindLabel && (
+              <span className="px-2 py-0.5 rounded-full bg-zinc-100 dark:bg-zinc-800 text-[10px] font-sans font-medium text-zinc-600 dark:text-zinc-300">
+                {kindLabel}
+              </span>
+            )}
+            {task.direction === 'upload' && task.phase && (
+              <span className="px-2 py-0.5 rounded-full bg-zinc-100 dark:bg-zinc-800 text-[10px] font-sans font-medium text-zinc-600 dark:text-zinc-300">
+                {task.phase === 'local' ? t.overview.phaseLocal : t.overview.phaseRemote}
+              </span>
+            )}
+            <span
+              className={
+                task.state === 'completed'
+                  ? 'text-emerald-600 dark:text-emerald-400 font-medium'
+                  : task.state === 'failed'
+                    ? 'text-red-600 dark:text-red-400 font-medium'
+                    : task.state === 'transferring'
+                      ? 'text-[#007AFF] dark:text-[#0A84FF] font-medium'
+                      : task.state === 'cancelled'
+                        ? 'text-zinc-500 dark:text-zinc-400'
+                        : ''
+              }
+            >
+              {stateLabel}
+            </span>
+            <span aria-hidden="true">·</span>
+            <span dir="ltr">
+              {unknownSize
+                ? '—'
+                : `${formatBytes(task.transferredBytes, 2, locale)} / ${formatBytes(task.size, 2, locale)} (${formatPercent(pct, locale)})`}
+            </span>
+            {task.isChunkedResume && (
+              <>
+                <span aria-hidden="true">·</span>
+                <span>
+                  {t.overview.chunkedResumeTag} ({formatNumber(task.currentChunk, locale)}/{formatNumber(task.totalChunks, locale)})
+                </span>
+              </>
+            )}
+            {task.state === 'transferring' && task.speedBps > 0 && (
+              <>
+                <span aria-hidden="true">·</span>
+                <span dir="ltr">{formatBytes(task.speedBps, 1, locale)}/s</span>
+              </>
+            )}
+          </div>
+
+          {task.state === 'failed' && task.errorMessage && (
+            <p className="text-[11px] leading-relaxed text-red-600 dark:text-red-400 break-words">{task.errorMessage}</p>
+          )}
+
+          {!unknownSize && (
+            <div
+              role="progressbar"
+              aria-valuemin={0}
+              aria-valuemax={100}
+              aria-valuenow={Math.round(pct)}
+              aria-label={task.fileName}
+              className="w-full h-1.5 rounded-full bg-zinc-200/80 dark:bg-zinc-800 overflow-hidden"
+            >
+              <div
+                className={`h-full transition-transform duration-200 origin-left ${
+                  task.state === 'completed'
+                    ? 'bg-emerald-500'
+                    : task.state === 'failed'
+                      ? 'bg-red-500'
+                      : task.state === 'paused'
+                        ? 'bg-amber-500'
+                        : task.state === 'cancelled'
+                          ? 'bg-zinc-400 dark:bg-zinc-600'
+                          : 'bg-[#007AFF] dark:bg-[#0A84FF]'
+                }`}
+                style={{ transform: `scaleX(${pct / 100})` }}
+              />
+            </div>
+          )}
+        </div>
+      </div>
+
+      <div className="flex items-center gap-1.5 shrink-0">
+        {!isQueue && task.direction === 'upload' && task.state === 'failed' && (
+          <PlainButton
+            type="button"
+            className={OUTLINE_PLAIN_BTN}
+            onClick={() => onRetryTransfer(task.id)}
+            aria-label={`${t.overview.retryBtn} ${task.fileName}`}
+          >
+            <RotateCw className="w-3.5 h-3.5" />
+            <span>{t.overview.retryBtn}</span>
+          </PlainButton>
+        )}
+        {!isQueue && task.direction === 'upload' && (task.state === 'transferring' || task.state === 'paused' || task.state === 'queued') && (
+          <PlainButton
+            type="button"
+            className={OUTLINE_PLAIN_BTN}
+            onClick={() => onToggleTransferPause(task.id)}
+            aria-label={`${task.state === 'transferring' ? t.overview.pauseBtn : t.overview.resumeBtn} ${task.fileName}`}
+          >
+            {task.state === 'transferring' ? (
+              <>
+                <Pause className="w-3.5 h-3.5" />
+                <span>{t.overview.pauseBtn}</span>
+              </>
+            ) : (
+              <>
+                <Play className="w-3.5 h-3.5" />
+                <span>{t.overview.resumeBtn}</span>
+              </>
+            )}
+          </PlainButton>
+        )}
+        {isQueue
+          ? (task.state === 'queued' || task.state === 'transferring') && (
+              <PlainButton
+                type="button"
+                onClick={() => onCancelQueueJob(task)}
+                data-testid="queue-cancel"
+                aria-label={`${t.overview.cancelBtn} ${task.fileName}`}
+                className="text-zinc-400 hover:text-red-600 dark:hover:text-red-400"
+              >
+                <X className="w-4 h-4" />
+              </PlainButton>
+            )
+          : task.direction !== 'download' && (
+              <PlainButton
+                type="button"
+                onClick={() => onCancelTransfer(task.id)}
+                aria-label={`${t.overview.cancelBtn} ${task.fileName}`}
+                className="text-zinc-400 hover:text-red-600 dark:hover:text-red-400"
+              >
+                <X className="w-4 h-4" />
+              </PlainButton>
+            )}
+      </div>
+    </div>
+  );
+});

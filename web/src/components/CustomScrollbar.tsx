@@ -36,7 +36,11 @@ function useScrollbar(
     const maxScroll = Math.max(1, scrollHeight - clientHeight);
     const maxThumbTop = Math.max(0, trackHeight - thumbHeight);
     const thumbTop = Math.min(maxThumbTop, Math.max(0, (scrollTop / maxScroll) * maxThumbTop));
-    setMetrics({ hasOverflow, thumbHeight, thumbTop });
+    setMetrics((prev) =>
+      prev.hasOverflow === hasOverflow && prev.thumbHeight === thumbHeight && prev.thumbTop === thumbTop
+        ? prev
+        : { hasOverflow, thumbHeight, thumbTop }
+    );
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [getScroll, minThumb, inset]);
 

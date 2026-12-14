@@ -382,12 +382,19 @@ export function sortFileItems(
   field: SortField,
   order: SortOrder,
   allFilesForDirSizes?: FileItem[],
-  locale?: Locale
+  locale?: Locale,
+  precomputedDirSizes?: Map<string, number>
 ): FileItem[] {
-  const dirSizeCache = new Map<string, number>();
-  if (field === 'size' && allFilesForDirSizes) {
-    // 一次线性汇总全部目录子树字节，逐目录调 computeDirectoryStats 会退化成 O(目录数 × 全量)
-    for (const [id, bytes] of computeDirectorySizes(allFilesForDirSizes)) dirSizeCache.set(id, bytes);
+  const dirSizeCache =
+    field === 'size'
+      ? (precomputedDirSizes ?? (allFilesForDirSizes ? computeDirectorySizes(allFilesForDirSizes) : new Map<string, number>()))
+      : new Map<string, number>();
+
+  const timeCache = new Map<string, number>();
+  if (field === 'updatedAt') {
+    for (const item of items) {
+      timeCache.set(item.id, new Date(item.updatedAt).getTime());
+    }
   }
 
   const collatorLocale = locale ? getLocaleMeta(locale).collatorLocale : undefined;
@@ -410,7 +417,7 @@ export function sortFileItems(
       const sizeB = b.isDir ? (dirSizeCache.get(b.id) ?? 0) : b.size;
       cmp = sizeA - sizeB;
     } else if (field === 'updatedAt') {
-      cmp = new Date(a.updatedAt).getTime() - new Date(b.updatedAt).getTime();
+      cmp = (timeCache.get(a.id) ?? 0) - (timeCache.get(b.id) ?? 0);
     }
 
     if (cmp === 0) {
@@ -544,14 +551,48 @@ export function pickActiveVolume(preferred: string, current: string, names: stri
 /**
  * Aggregates per-volume totals for the overview cards.
  */
+export type VolumeCategoryBytes = Record<Exclude<FileCategory, 'folder'>, number>;
+
+const emptyCategoryBytes = (): VolumeCategoryBytes => ({
+  archive: 0,
+  video: 0,
+  audio: 0,
+  image: 0,
+  pdf: 0,
+  document: 0,
+});
+
 export function computeOverviewSummary(volumes: VolumeInfo[], files: FileItem[]) {
+  const byVol = new Map<
+    string,
+    { fileCount: number; folderCount: number; totalBytes: number; categoryBytes: VolumeCategoryBytes }
+  >();
+  for (const vol of volumes) {
+    byVol.set(vol.id, { fileCount: 0, folderCount: 0, totalBytes: 0, categoryBytes: emptyCategoryBytes() });
+  }
+
+  for (const item of files) {
+    const bucket = byVol.get(item.volumeId);
+    if (!bucket) continue;
+    if (item.isDir) {
+      bucket.folderCount += 1;
+    } else {
+      bucket.fileCount += 1;
+      bucket.totalBytes += item.size;
+      if (item.category !== 'folder') {
+        bucket.categoryBytes[item.category] = (bucket.categoryBytes[item.category] ?? 0) + item.size;
+      }
+    }
+  }
+
   const perVolume = volumes.map((vol) => {
-    const stats = computeDirectoryStats(files, vol.id, null);
+    const bucket = byVol.get(vol.id)!;
     return {
       volume: vol,
-      fileCount: stats.fileCount,
-      folderCount: stats.folderCount,
-      totalBytes: stats.totalBytes,
+      fileCount: bucket.fileCount,
+      folderCount: bucket.folderCount,
+      totalBytes: bucket.totalBytes,
+      categoryBytes: bucket.categoryBytes,
     };
   });
 

@@ -11,12 +11,12 @@ const TOAST_MAX = 4;
 
 export function useToasts() {
   const [toasts, setToasts] = useState<ToastMessage[]>([]);
-  const timers = useRef<number[]>([]);
+  const timers = useRef<Map<string, number>>(new Map());
 
   useEffect(
     () => () => {
-      timers.current.forEach((id) => window.clearTimeout(id));
-      timers.current = [];
+      timers.current.forEach((timerId) => window.clearTimeout(timerId));
+      timers.current.clear();
     },
     []
   );
@@ -27,10 +27,10 @@ export function useToasts() {
       setToasts((prev) => [...prev.slice(-(TOAST_MAX - 1)), { id, type, text, ...(action ? { action } : {}) }]);
       if (type !== 'pending') {
         const timer = window.setTimeout(() => {
-          timers.current = timers.current.filter((item) => item !== timer);
+          timers.current.delete(id);
           setToasts((prev) => prev.filter((item) => item.id !== id));
         }, TOAST_TTL_MS);
-        timers.current.push(timer);
+        timers.current.set(id, timer);
       }
       return id;
     },
@@ -38,6 +38,11 @@ export function useToasts() {
   );
 
   const dismissToast = useCallback((id: string) => {
+    const timer = timers.current.get(id);
+    if (timer !== undefined) {
+      window.clearTimeout(timer);
+      timers.current.delete(id);
+    }
     setToasts((prev) => prev.filter((item) => item.id !== id));
   }, []);
 

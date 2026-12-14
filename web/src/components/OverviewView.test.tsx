@@ -235,4 +235,24 @@ describe('OverviewView', () => {
       })
     ).toBeNull();
   });
+
+  it('卷内分类进度条包含 document 分类', () => {
+    const docFile: FileItem = {
+      id: 'doc-1',
+      volumeId: 'demo',
+      parentId: null,
+      name: 'notes.txt',
+      isDir: false,
+      size: 2048,
+      updatedAt: '2026-11-15T10:00:00Z',
+      category: 'document',
+    };
+    renderView({
+      volumes: [volume('demo', 'demo')],
+      files: [docFile],
+    });
+
+    const barSegment = document.querySelector<HTMLElement>('[style*="rgb(59, 130, 246)"]');
+    expect(barSegment).not.toBeNull();
+  });
 });

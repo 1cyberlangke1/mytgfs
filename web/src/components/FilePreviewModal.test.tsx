@@ -41,6 +41,13 @@ function dummyFile(
 }
 
 describe('inlinePreviewBlocked', () => {
+  beforeEach(() => {
+    installDialogShim();
+  });
+
+  afterEach(() => {
+    cleanup();
+  });
   const MB = 1024 * 1024;
 
   it('大视频不拦：走 Range 窗口', () => {
@@ -69,6 +76,105 @@ describe('inlinePreviewBlocked', () => {
 
   it('目录不拦', () => {
     expect(inlinePreviewBlocked(0, 'folder', true, false)).toBe(false);
+  });
+
+  it('超过 32 MiB 的图片拦截内联预览并显示过大提示', () => {
+    const MB = 1024 * 1024;
+    const bigImg = dummyFile({
+      id: 'big-img',
+      name: 'huge.png',
+      category: 'image',
+      size: 33 * MB,
+      previewUrl: '/api/file?vol=demo&path=%2Fhuge.png&inline=1',
+    });
+
+    render(
+      <FilePreviewModal
+        file={bigImg}
+        allFiles={[bigImg]}
+        t={DICTIONARY.zh!}
+        locale="zh"
+        onClose={vi.fn()}
+        onDownload={vi.fn()}
+      />
+    );
+
+    expect(screen.getByText(DICTIONARY.zh!.preview.tooLargeToPreview)).toBeTruthy();
+    expect(document.querySelector('img')).toBeNull();
+  });
+
+  it('侧栏缩略图 404 不影响主区图片，主区缩略图 404 会回落原图', () => {
+    const imgFile = dummyFile({
+      id: 'img-1',
+      name: 'pic.png',
+      category: 'image',
+      size: 1024,
+      thumbnailUrl: '/api/thumb?vol=demo&path=%2Fpic.png&side=1',
+      previewUrl: '/api/file?vol=demo&path=%2Fpic.png&inline=1',
+    });
+
+    render(
+      <FilePreviewModal
+        file={imgFile}
+        allFiles={[imgFile]}
+        t={DICTIONARY.zh!}
+        locale="zh"
+        onClose={vi.fn()}
+        onDownload={vi.fn()}
+      />
+    );
+
+    const sideThumb = screen.getByAltText('pic.png thumbnail');
+    fireEvent.error(sideThumb);
+    expect(screen.queryByAltText('pic.png thumbnail')).toBeNull();
+
+    // 主区图片仍存在，先请求缩略图，404 后回落到 previewUrl 原图
+    const mainImg = screen.getByAltText('pic.png') as HTMLImageElement;
+    expect(mainImg.getAttribute('src')).toContain('/api/thumb');
+    fireEvent.error(mainImg);
+    expect((screen.getByAltText('pic.png') as HTMLImageElement).getAttribute('src')).toBe(imgFile.previewUrl);
+  });
+
+  it('关闭或切换文件时释放 video/audio 媒体流与解码器', () => {
+    const pauseSpy = vi.spyOn(HTMLMediaElement.prototype, 'pause').mockImplementation(() => {});
+    const loadSpy = vi.spyOn(HTMLMediaElement.prototype, 'load').mockImplementation(() => {});
+    const v1 = dummyFile({ id: 'v1', name: 'a.mp4', category: 'video', size: 1024 });
+    const v2 = dummyFile({ id: 'v2', name: 'b.mp4', category: 'video', size: 2048 });
+
+    const { rerender, unmount } = render(
+      <FilePreviewModal
+        file={v1}
+        allFiles={[v1, v2]}
+        t={DICTIONARY.zh!}
+        locale="zh"
+        onClose={vi.fn()}
+        onDownload={vi.fn()}
+      />
+    );
+
+    const videoEl = document.querySelector('video')!;
+    const removeAttrSpy = vi.spyOn(videoEl, 'removeAttribute');
+
+    rerender(
+      <FilePreviewModal
+        file={v2}
+        allFiles={[v1, v2]}
+        t={DICTIONARY.zh!}
+        locale="zh"
+        onClose={vi.fn()}
+        onDownload={vi.fn()}
+      />
+    );
+
+    expect(pauseSpy).toHaveBeenCalledTimes(1);
+    expect(removeAttrSpy).toHaveBeenCalledWith('src');
+    expect(loadSpy).toHaveBeenCalledTimes(1);
+
+    unmount();
+    expect(pauseSpy).toHaveBeenCalledTimes(2);
+    expect(loadSpy).toHaveBeenCalledTimes(2);
+    pauseSpy.mockRestore();
+    loadSpy.mockRestore();
   });
 });
 

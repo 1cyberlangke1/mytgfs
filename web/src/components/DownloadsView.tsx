@@ -4,7 +4,7 @@ import type { DownloadItem, DownloadTask, Locale } from '../types';
 import { formatBytes, inferFileCategory } from '../utils/fsLogic';
 import { formatDateTime, formatPercent, type Translations } from '../utils/i18n';
 import { RichFileTypeEmblem } from './VisualAssets';
-import { Button } from './ui';
+import { Button, PlainButton } from './ui';
 
 interface DownloadsViewProps {
   t: Translations;
@@ -119,17 +119,29 @@ export const DownloadsView: React.FC<DownloadsViewProps> = (p) => {
                     </div>
                     <div className="flex items-center gap-1.5 shrink-0">
                       {task.state === 'running' ? (
-                        <Button type="button" variant="outline" size="icon" aria-label={t.downloads.taskPause} title={t.downloads.taskPause} onClick={() => onTask(task.id, 'pause')}>
+                        <PlainButton
+                          type="button"
+                          aria-label={t.downloads.taskPause}
+                          title={t.downloads.taskPause}
+                          onClick={() => onTask(task.id, 'pause')}
+                          className="border border-zinc-200/90 bg-white/90 text-zinc-700 shadow-2xs hover:bg-zinc-50 dark:border-zinc-800 dark:bg-zinc-900/70 dark:text-zinc-200 dark:hover:bg-zinc-800/80"
+                        >
                           <Pause className="w-3.5 h-3.5" />
-                        </Button>
+                        </PlainButton>
                       ) : (
-                        <Button type="button" variant="outline" size="icon" aria-label={t.downloads.taskResume} title={t.downloads.taskResume} onClick={() => onTask(task.id, 'resume')}>
+                        <PlainButton
+                          type="button"
+                          aria-label={t.downloads.taskResume}
+                          title={t.downloads.taskResume}
+                          onClick={() => onTask(task.id, 'resume')}
+                          className="border border-zinc-200/90 bg-white/90 text-zinc-700 shadow-2xs hover:bg-zinc-50 dark:border-zinc-800 dark:bg-zinc-900/70 dark:text-zinc-200 dark:hover:bg-zinc-800/80"
+                        >
                           <Play className="w-3.5 h-3.5" />
-                        </Button>
+                        </PlainButton>
                       )}
-                      <Button type="button" variant="ghost" size="icon" aria-label={t.downloads.taskCancel} title={t.downloads.taskCancel} onClick={() => onTask(task.id, 'cancel')}>
+                      <PlainButton type="button" aria-label={t.downloads.taskCancel} title={t.downloads.taskCancel} onClick={() => onTask(task.id, 'cancel')}>
                         <X className="w-3.5 h-3.5" />
-                      </Button>
+                      </PlainButton>
                     </div>
                   </div>
                   {task.size > 0 && (
@@ -190,7 +202,7 @@ export const DownloadsView: React.FC<DownloadsViewProps> = (p) => {
           )}
           <ul className="stagger divide-y divide-zinc-200/70 dark:divide-zinc-800/70">
             {files.map((f) => (
-              <li key={f.name} data-download-name={f.name} className="flex items-center gap-3 px-4 py-3 hover:bg-zinc-50 dark:hover:bg-zinc-900/40 transition-colors">
+              <li key={f.name} data-download-name={f.name} className="row-cv flex items-center gap-3 px-4 py-3 hover:bg-zinc-50 dark:hover:bg-zinc-900/40 transition-colors">
                 {exporting && (
                   <input
                     type="checkbox"
@@ -212,10 +224,10 @@ export const DownloadsView: React.FC<DownloadsViewProps> = (p) => {
                 {confirming === f.name ? (
                   <div className="flex items-center gap-2 shrink-0">
                     <span className="text-[11px] text-red-600 dark:text-red-400">{t.downloads.confirmDelete}</span>
-                    <Button
+                    <PlainButton
                       type="button"
-                      variant="destructive"
                       autoFocus
+                      className="h-9 w-auto px-3.5 rounded-xl bg-[#FF3B30] text-white shadow-xs hover:bg-[#E0352B] active:bg-[#C92E24] dark:bg-[#FF453A] dark:text-white dark:hover:bg-[#FF3B30]"
                       onKeyDown={(e) => {
                         if (e.key !== 'Escape') return;
                         // 行内确认层的 Esc 自己消化，别让全局把焦点送回导航
@@ -228,19 +240,23 @@ export const DownloadsView: React.FC<DownloadsViewProps> = (p) => {
                       }}
                     >
                       {t.downloads.confirmDeleteBtn}
-                    </Button>
-                    <Button type="button" variant="outline" onClick={() => setConfirming('')}>
+                    </PlainButton>
+                    <PlainButton
+                      type="button"
+                      className="h-9 w-auto px-3.5 rounded-xl border border-zinc-200/90 bg-white/90 text-zinc-700 shadow-2xs hover:bg-zinc-50 dark:border-zinc-800 dark:bg-zinc-900/70 dark:text-zinc-200 dark:hover:bg-zinc-800/80"
+                      onClick={() => setConfirming('')}
+                    >
                       {t.downloads.cancelBtn}
-                    </Button>
+                    </PlainButton>
                   </div>
                 ) : (
                   <>
-                    <Button type="button" variant="ghost" aria-label={t.downloads.previewBtn} title={t.downloads.previewBtn} onClick={() => onPreview(f.name)}>
+                    <PlainButton type="button" aria-label={t.downloads.previewBtn} title={t.downloads.previewBtn} onClick={() => onPreview(f.name)}>
                       <Eye className="w-3.5 h-3.5" />
-                    </Button>
-                    <Button type="button" variant="ghost" aria-label={t.downloads.removeBtn} title={t.downloads.removeBtn} onClick={() => setConfirming(f.name)}>
+                    </PlainButton>
+                    <PlainButton type="button" aria-label={t.downloads.removeBtn} title={t.downloads.removeBtn} onClick={() => setConfirming(f.name)}>
                       <Trash2 className="w-3.5 h-3.5" />
-                    </Button>
+                    </PlainButton>
                   </>
                 )}
               </li>

@@ -196,6 +196,23 @@ function useSettingsForm(p: {
   const [savedSection, setSavedSection] = useState('');
   const savedRef = useRef(saved);
   savedRef.current = saved;
+  const savedTimerRef = useRef<number | null>(null);
+
+  useEffect(
+    () => () => {
+      if (savedTimerRef.current !== null) window.clearTimeout(savedTimerRef.current);
+    },
+    []
+  );
+
+  const flashSavedSection = (section: string) => {
+    if (savedTimerRef.current !== null) window.clearTimeout(savedTimerRef.current);
+    setSavedSection(section);
+    savedTimerRef.current = window.setTimeout(() => {
+      savedTimerRef.current = null;
+      setSavedSection('');
+    }, 1600);
+  };
 
   // 外部改了配置（推送）时才同步；正在编辑的字段保留用户输入
   useEffect(() => {
@@ -239,16 +256,14 @@ function useSettingsForm(p: {
     const firstError = Object.values(nextErrors).find(Boolean);
     if (firstError) return onNotifyError(firstError);
     if (Object.keys(payload).length === 0) {
-      setSavedSection(section);
-      window.setTimeout(() => setSavedSection(''), 1600);
+      flashSavedSection(section);
       return;
     }
     setSavingSection(section);
     onSaveSettings(payload)
       .then(() => {
         setSaved((prev) => ({ ...prev, ...payload }));
-        setSavedSection(section);
-        window.setTimeout(() => setSavedSection(''), 1600);
+        flashSavedSection(section);
       })
       .catch((err) => onNotifyError(errText(err)))
       .finally(() => setSavingSection(''));

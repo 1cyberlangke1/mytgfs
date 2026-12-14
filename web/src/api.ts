@@ -46,12 +46,13 @@ async function bridgeFetch(path: string, init?: RequestInit): Promise<Response> 
     cancel?: () => void;
   };
   const signal = init?.signal;
+  const onAbort = () => pending.cancel?.();
   if (signal) {
     if (signal.aborted) {
       pending.cancel?.();
       throw new ApiError('aborted', 0);
     }
-    signal.addEventListener('abort', () => pending.cancel?.(), { once: true });
+    signal.addEventListener('abort', onAbort, { once: true });
   }
   try {
     const reply = (await pending) as BridgeReply;
@@ -64,6 +65,8 @@ async function bridgeFetch(path: string, init?: RequestInit): Promise<Response> 
   } catch (err) {
     if (signal?.aborted) throw new ApiError('aborted', 0);
     throw err;
+  } finally {
+    signal?.removeEventListener('abort', onAbort);
   }
 }
 
@@ -266,35 +269,52 @@ function putChunk(
   signal?: AbortSignal
 ): Promise<number> {
   return new Promise((resolve, reject) => {
+    if (signal?.aborted) {
+      reject(new ApiError('aborted', 0));
+      return;
+    }
     const xhr = new XMLHttpRequest();
+    const onAbort = () => xhr.abort();
+    const cleanup = () => {
+      signal?.removeEventListener('abort', onAbort);
+      xhr.onload = null;
+      xhr.onerror = null;
+      xhr.onabort = null;
+      xhr.upload.onprogress = null;
+    };
     xhr.open('PUT', `/api/upload/chunk?${new URLSearchParams({ id, offset: String(offset) }).toString()}`);
     xhr.setRequestHeader('Content-Type', 'application/octet-stream');
     xhr.responseType = 'text';
     xhr.upload.onprogress = (ev) => {
       if (ev.lengthComputable && onProgress) onProgress(Math.min(1, (offset + ev.loaded) / Math.max(1, total)));
     };
-    xhr.onerror = () => reject(new ApiError('network error', 0));
-    xhr.onabort = () => reject(new ApiError('aborted', 0));
+    xhr.onerror = () => {
+      cleanup();
+      reject(new ApiError('network error', 0));
+    };
+    xhr.onabort = () => {
+      cleanup();
+      reject(new ApiError('aborted', 0));
+    };
     xhr.onload = () => {
+      const status = xhr.status;
+      const responseText = xhr.responseText;
+      cleanup();
       let payload: unknown = null;
       try {
-        payload = JSON.parse(xhr.responseText);
+        payload = JSON.parse(responseText);
       } catch {
         payload = null;
       }
-      if (xhr.status >= 200 && xhr.status < 300) {
+      if (status >= 200 && status < 300) {
         const next = (payload as { offset?: number } | null)?.offset;
         resolve(typeof next === 'number' ? next : offset + body.size);
         return;
       }
-      reject(new ApiError(asMessage(payload) || `upload failed (${xhr.status})`, xhr.status));
+      reject(new ApiError(asMessage(payload) || `upload failed (${status})`, status));
     };
     if (signal) {
-      if (signal.aborted) {
-        reject(new ApiError('aborted', 0));
-        return;
-      }
-      signal.addEventListener('abort', () => xhr.abort(), { once: true });
+      signal.addEventListener('abort', onAbort, { once: true });
     }
     xhr.send(body);
   });
@@ -323,15 +343,19 @@ export async function uploadFile(
   signal?: AbortSignal,
   resume?: UploadResume,
   onSession?: (id: string) => void
-): Promise<{ path: string; job: number }> {
+): Promise<{ path: string; job: number; thumb?: Blob | null }> {
   const session = resume?.id
     ? { id: resume.id }
     : await request<{ id: string }>('/api/upload/init', json('POST', { vol: volume, dir, rel, name, size: file.size }));
   onSession?.(session.id);
-  // 抽帧与分片并行：抽帧慢不挡内容上传，提交前再等它一次
+  let extractedThumb: Blob | null = null;
+  // 抽帧与分片并行：抽帧慢不挡内容上传，提交前再等它一次，并复用同一份抽帧结果
   const thumbTask = resume?.id
     ? Promise.resolve()
-    : makeVideoThumb(file).then((blob) => (blob ? putUploadThumb(session.id, blob) : undefined));
+    : makeVideoThumb(file).then((blob) => {
+        extractedThumb = blob;
+        return blob ? putUploadThumb(session.id, blob) : undefined;
+      });
   let offset = resume?.offset ?? 0;
   try {
     while (offset < file.size) {
@@ -343,7 +367,7 @@ export async function uploadFile(
     await thumbTask;
     const done = await request<{ path: string; job?: number }>(`/api/upload/commit?id=${encodeURIComponent(session.id)}`, { method: 'POST' });
     onProgress?.(1);
-    return { path: done?.path ?? '', job: done?.job ?? 0 };
+    return { path: done?.path ?? '', job: done?.job ?? 0, thumb: extractedThumb };
   } catch (err) {
     void thumbTask.catch(() => undefined);
     if (err instanceof ApiError && err.status === 0 && err.message === 'aborted') throw new UploadPaused(session.id, offset);
@@ -445,13 +469,41 @@ export interface MytgfsNativeBridge {
   pickCover?: (this: MytgfsNativeBridge, vol: string) => void;
 }
 
+const NATIVE_RESUME_GRACE_MS = 1500;
+let activeImportPromise: Promise<{ uploaded: number; failed: number; failedNames: string[] }> | null = null;
+let activeCoverPromise: Promise<boolean> | null = null;
+
+function withNativeResumeFallback(onResumeFallback: () => void): () => void {
+  let timer: number | null = null;
+  const schedule = () => {
+    if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+    if (timer !== null) window.clearTimeout(timer);
+    timer = window.setTimeout(() => {
+      timer = null;
+      onResumeFallback();
+    }, NATIVE_RESUME_GRACE_MS);
+  };
+  const onFocus = () => schedule();
+  const onVisibility = () => {
+    if (document.visibilityState === 'visible') schedule();
+  };
+  window.addEventListener('focus', onFocus);
+  document.addEventListener('visibilitychange', onVisibility);
+  return () => {
+    if (timer !== null) window.clearTimeout(timer);
+    window.removeEventListener('focus', onFocus);
+    document.removeEventListener('visibilitychange', onVisibility);
+  };
+}
+
 // nativeImport 走安卓原生选择器：壳用 SAF 打开 fd 交给服务端接管，字节不进 JS。
 function nativeImport(
   zone: 'file' | 'folder',
   volume: string,
   dir: string
 ): Promise<{ uploaded: number; failed: number; failedNames: string[] }> {
-  return new Promise((resolve, reject) => {
+  if (activeImportPromise) return activeImportPromise;
+  const promise = new Promise<{ uploaded: number; failed: number; failedNames: string[] }>((resolve, reject) => {
     const w = window as unknown as {
       mytgfsNative?: MytgfsNativeBridge;
       _mytgfsFileImport?: (uploaded: number, failed: number, failedNames?: string[]) => void;
@@ -463,27 +515,46 @@ function nativeImport(
       reject(new ApiError('native picker unavailable', 0));
       return;
     }
-    const done = (uploaded: number, failed: number, failedNames?: string[]) =>
+    let settled = false;
+    let detachResume = () => {};
+    const cleanup = () => {
+      detachResume();
+      delete w._mytgfsFileImport;
+      delete w._mytgfsFolderImport;
+    };
+    const done = (uploaded: number, failed: number, failedNames?: string[]) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
       resolve({ uploaded, failed, failedNames: failedNames ?? [] });
-    if (zone === 'file') {
-      w._mytgfsFileImport = (uploaded, failed, failedNames) => {
-        delete w._mytgfsFileImport;
-        done(uploaded, failed, failedNames);
-      };
-      native.pickFileImport!(volume, dir);
-    } else {
-      w._mytgfsFolderImport = (uploaded, failed, failedNames) => {
-        delete w._mytgfsFolderImport;
-        done(uploaded, failed, failedNames);
-      };
-      native.pickFolderImport!(volume, dir);
+    };
+    detachResume = withNativeResumeFallback(() => done(0, 0, []));
+    try {
+      if (zone === 'file') {
+        w._mytgfsFileImport = (uploaded, failed, failedNames) => done(uploaded, failed, failedNames);
+        native.pickFileImport!(volume, dir);
+      } else {
+        w._mytgfsFolderImport = (uploaded, failed, failedNames) => done(uploaded, failed, failedNames);
+        native.pickFolderImport!(volume, dir);
+      }
+    } catch (err) {
+      if (!settled) {
+        settled = true;
+        cleanup();
+        reject(err);
+      }
     }
+  }).finally(() => {
+    if (activeImportPromise === promise) activeImportPromise = null;
   });
+  activeImportPromise = promise;
+  return promise;
 }
 export const importFileNative = (volume: string, dir: string) => nativeImport('file', volume, dir);
 export const importFolderNative = (volume: string, dir: string) => nativeImport('folder', volume, dir);
 export function pickCoverNative(volume: string): Promise<boolean> {
-  return new Promise((resolve, reject) => {
+  if (activeCoverPromise) return activeCoverPromise;
+  const promise = new Promise<boolean>((resolve, reject) => {
     const w = window as unknown as {
       mytgfsNative?: MytgfsNativeBridge;
       _mytgfsCoverPicked?: (ok: boolean) => void;
@@ -493,10 +564,32 @@ export function pickCoverNative(volume: string): Promise<boolean> {
       reject(new ApiError('native cover picker unavailable', 0));
       return;
     }
-    w._mytgfsCoverPicked = (ok) => {
+    let settled = false;
+    let detachResume = () => {};
+    const cleanup = () => {
+      detachResume();
       delete w._mytgfsCoverPicked;
+    };
+    const done = (ok: boolean) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
       resolve(ok);
     };
-    native.pickCover(volume);
+    detachResume = withNativeResumeFallback(() => done(false));
+    try {
+      w._mytgfsCoverPicked = (ok) => done(ok);
+      native.pickCover(volume);
+    } catch (err) {
+      if (!settled) {
+        settled = true;
+        cleanup();
+        reject(err);
+      }
+    }
+  }).finally(() => {
+    if (activeCoverPromise === promise) activeCoverPromise = null;
   });
+  activeCoverPromise = promise;
+  return promise;
 }

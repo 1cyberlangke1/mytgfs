@@ -1,4 +1,4 @@
-import React, { useId, useState, useEffect } from 'react';
+import React, { useEffect, useId, useRef, useState } from 'react';
 import { FileCategory } from '../types';
 
 // 已知加载失败的缩略图地址集合：列表滚动时避免对同一 404 地址反复发请求。
@@ -6,12 +6,60 @@ const failedThumbUrls = new Set<string>();
 // maxFailedThumbs 限制失败集合大小：长会话浏览大量坏图时不无限增长。
 const maxFailedThumbs = 500;
 
+const MAX_THUMB_CONCURRENCY = 5;
+let activeThumbLoads = 0;
+const thumbWaitQueue: Array<() => void> = [];
+
+function acquireThumbSlot(grant: () => void): () => void {
+  let released = false;
+  let granted = false;
+
+  const release = () => {
+    if (released) return;
+    released = true;
+    const idx = thumbWaitQueue.indexOf(onGrant);
+    if (idx >= 0) thumbWaitQueue.splice(idx, 1);
+    if (granted) {
+      activeThumbLoads = Math.max(0, activeThumbLoads - 1);
+      const next = thumbWaitQueue.shift();
+      if (next) next();
+    }
+  };
+
+  const onGrant = () => {
+    if (released) {
+      const next = thumbWaitQueue.shift();
+      if (next) next();
+      return;
+    }
+    granted = true;
+    activeThumbLoads += 1;
+    grant();
+  };
+
+  if (activeThumbLoads < MAX_THUMB_CONCURRENCY) {
+    onGrant();
+  } else {
+    thumbWaitQueue.push(onGrant);
+  }
+  return release;
+}
+
+function recordFailedThumb(url: string): void {
+  if (failedThumbUrls.has(url)) return;
+  if (failedThumbUrls.size >= maxFailedThumbs) {
+    const oldest = failedThumbUrls.values().next().value;
+    if (oldest !== undefined) failedThumbUrls.delete(oldest);
+  }
+  failedThumbUrls.add(url);
+}
+
 /**
  * FileThumb 优先显示服务端缩略图，加载失败自动回退成文件类型图标。
  *
  * 输入：name 文件名（alt 文本）；category 文件类型；thumbnailUrl 缩略图地址（可为空）；size 图标规格
  * 输出：<img>（正常）或 <RichFileTypeEmblem>（无地址/加载失败）
- * 预期：失败地址进入 failedThumbUrls，后续渲染不再重试；地址变化时重置失败状态
+ * 预期：视口懒触发 + 有界并发池限制 /api/thumb 风暴；失败地址按 FIFO 淘汰
  */
 export const FileThumb: React.FC<{
   name: string;
@@ -19,34 +67,93 @@ export const FileThumb: React.FC<{
   thumbnailUrl?: string;
   size?: 'sm' | 'lg';
 }> = ({ name, category, thumbnailUrl, size = 'sm' }) => {
-  const [failed, setFailed] = useState(
-    !thumbnailUrl || failedThumbUrls.has(thumbnailUrl)
-  );
+  const hostRef = useRef<HTMLSpanElement | null>(null);
+  const [inView, setInView] = useState(() => typeof IntersectionObserver === 'undefined');
+  const [canLoad, setCanLoad] = useState(false);
+  const [loaded, setLoaded] = useState(false);
+  const [failed, setFailed] = useState(!thumbnailUrl || failedThumbUrls.has(thumbnailUrl));
+  const releaseSlotRef = useRef<(() => void) | null>(null);
+
   useEffect(() => {
     setFailed(!thumbnailUrl || failedThumbUrls.has(thumbnailUrl));
+    setLoaded(false);
+    setCanLoad(false);
   }, [thumbnailUrl]);
+
+  useEffect(() => {
+    if (!thumbnailUrl || failed) return;
+    if (typeof IntersectionObserver === 'undefined') {
+      setInView(true);
+      return;
+    }
+    const el = hostRef.current;
+    if (!el) return;
+    const observer = new IntersectionObserver(
+      (entries) => {
+        if (entries[0]?.isIntersecting) {
+          setInView(true);
+          observer.disconnect();
+        }
+      },
+      { rootMargin: '200px' }
+    );
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, [thumbnailUrl, failed]);
+
+  useEffect(() => {
+    if (!thumbnailUrl || failed || !inView) return;
+    const release = acquireThumbSlot(() => setCanLoad(true));
+    releaseSlotRef.current = release;
+    return () => {
+      release();
+      if (releaseSlotRef.current === release) releaseSlotRef.current = null;
+    };
+  }, [thumbnailUrl, failed, inView]);
 
   if (failed || !thumbnailUrl) {
     return <RichFileTypeEmblem category={category} size={size} />;
   }
+
   const imgClass =
     size === 'lg'
       ? 'w-full h-full object-cover'
       : 'w-11 h-9 rounded-lg object-cover border border-zinc-200 dark:border-zinc-800 shrink-0';
+  const holderClass =
+    size === 'lg'
+      ? 'w-full h-full inline-flex items-center justify-center'
+      : 'w-11 h-9 inline-flex items-center justify-center shrink-0';
+
+  if (!canLoad) {
+    return (
+      <span ref={hostRef} className={holderClass}>
+        <RichFileTypeEmblem category={category} size={size} />
+      </span>
+    );
+  }
+
   return (
-    <img
-      src={thumbnailUrl}
-      alt={name}
-      referrerPolicy="no-referrer"
-      loading="lazy"
-      decoding="async"
-      onError={() => {
-        if (failedThumbUrls.size >= maxFailedThumbs) failedThumbUrls.clear();
-        failedThumbUrls.add(thumbnailUrl);
-        setFailed(true);
-      }}
-      className={imgClass}
-    />
+    <span ref={hostRef} className={loaded ? holderClass : holderClass}>
+      <img
+        src={thumbnailUrl}
+        alt={name}
+        referrerPolicy="no-referrer"
+        loading="lazy"
+        decoding="async"
+        onLoad={() => {
+          setLoaded(true);
+          releaseSlotRef.current?.();
+          releaseSlotRef.current = null;
+        }}
+        onError={() => {
+          releaseSlotRef.current?.();
+          releaseSlotRef.current = null;
+          recordFailedThumb(thumbnailUrl);
+          setFailed(true);
+        }}
+        className={imgClass}
+      />
+    </span>
   );
 };
 
@@ -82,7 +189,6 @@ export const BrandEmblemSvg: React.FC<{ className?: string }> = ({ className = '
         strokeOpacity="0.25"
         strokeWidth="1"
       />
-      {/* Layered vault plates + paper plane vector */}
       <path
         d="M10 14.5C10 12.567 11.567 11 13.5 11H18.2L20.7 13.5H26.5C28.433 13.5 30 15.067 30 17V25.5C30 27.433 28.433 29 26.5 29H13.5C11.567 29 10 27.433 10 25.5V14.5Z"
         fill="#FFFFFF"
@@ -99,38 +205,81 @@ export const BrandEmblemSvg: React.FC<{ className?: string }> = ({ className = '
   );
 };
 
+const EMBLEM_DEFS_ID = 'mytgfs-emblem-defs';
+const EMBLEM_GRADIENTS_MARKUP = `<defs>
+  <linearGradient id="mytgfs-emblem-fb" x1="4" y1="8" x2="44" y2="40" gradientUnits="userSpaceOnUse">
+    <stop offset="0%" stop-color="#0284C7" />
+    <stop offset="100%" stop-color="#0369A1" />
+  </linearGradient>
+  <linearGradient id="mytgfs-emblem-ff" x1="4" y1="15" x2="44" y2="41" gradientUnits="userSpaceOnUse">
+    <stop offset="0%" stop-color="#38BDF8" />
+    <stop offset="100%" stop-color="#0284C7" />
+  </linearGradient>
+  <linearGradient id="mytgfs-emblem-img" x1="6" y1="6" x2="42" y2="42" gradientUnits="userSpaceOnUse">
+    <stop offset="0%" stop-color="#10B981" />
+    <stop offset="100%" stop-color="#047857" />
+  </linearGradient>
+  <linearGradient id="mytgfs-emblem-vid" x1="6" y1="6" x2="42" y2="42" gradientUnits="userSpaceOnUse">
+    <stop offset="0%" stop-color="#F59E0B" />
+    <stop offset="100%" stop-color="#B45309" />
+  </linearGradient>
+  <linearGradient id="mytgfs-emblem-aud" x1="6" y1="6" x2="42" y2="42" gradientUnits="userSpaceOnUse">
+    <stop offset="0%" stop-color="#8B5CF6" />
+    <stop offset="100%" stop-color="#4C1D95" />
+  </linearGradient>
+  <linearGradient id="mytgfs-emblem-pdf" x1="8" y1="5" x2="40" y2="43" gradientUnits="userSpaceOnUse">
+    <stop offset="0%" stop-color="#F43F5E" />
+    <stop offset="100%" stop-color="#BE123C" />
+  </linearGradient>
+  <linearGradient id="mytgfs-emblem-arch" x1="6" y1="6" x2="42" y2="42" gradientUnits="userSpaceOnUse">
+    <stop offset="0%" stop-color="#475569" />
+    <stop offset="100%" stop-color="#1E293B" />
+  </linearGradient>
+</defs>`;
+
+function ensureSharedEmblemDefs(): void {
+  if (typeof document === 'undefined') return;
+  if (document.getElementById(EMBLEM_DEFS_ID)) return;
+  const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+  svg.setAttribute('id', EMBLEM_DEFS_ID);
+  svg.setAttribute('aria-hidden', 'true');
+  svg.setAttribute('width', '0');
+  svg.setAttribute('height', '0');
+  svg.style.position = 'absolute';
+  svg.style.width = '0';
+  svg.style.height = '0';
+  svg.style.overflow = 'hidden';
+  svg.style.pointerEvents = 'none';
+  svg.innerHTML = EMBLEM_GRADIENTS_MARKUP;
+  document.body?.appendChild(svg);
+}
+
 /**
- * Rich macOS/Finder-inspired multi-layered SVG emblem for each file category
+ * Rich macOS/Finder-inspired multi-layered SVG emblem for each file category.
+ * Uses shared document-level gradient defs and React.memo to minimize DOM weight.
  */
 export const RichFileTypeEmblem: React.FC<{
   category: FileCategory;
   size?: 'sm' | 'md' | 'lg';
-}> = ({ category, size = 'md' }) => {
-  const uid = useId().replace(/:/g, '');
+}> = React.memo(function RichFileTypeEmblem({ category, size = 'md' }) {
+  useEffect(() => {
+    ensureSharedEmblemDefs();
+  }, []);
+
   const dims =
     size === 'lg' ? 'w-14 h-14' : size === 'sm' ? 'w-9 h-9' : 'w-11 h-11';
 
   if (category === 'folder') {
     return (
       <svg viewBox="0 0 48 48" fill="none" className={`${dims} shrink-0`} aria-hidden="true">
-        <defs>
-          <linearGradient id={`fb-${uid}`} x1="4" y1="8" x2="44" y2="40" gradientUnits="userSpaceOnUse">
-            <stop offset="0%" stopColor="#0284C7" />
-            <stop offset="100%" stopColor="#0369A1" />
-          </linearGradient>
-          <linearGradient id={`ff-${uid}`} x1="4" y1="15" x2="44" y2="41" gradientUnits="userSpaceOnUse">
-            <stop offset="0%" stopColor="#38BDF8" />
-            <stop offset="100%" stopColor="#0284C7" />
-          </linearGradient>
-        </defs>
         <path
           d="M5 13C5 10.7909 6.79086 9 9 9H18.3431C19.404 9 20.4214 9.42143 21.1716 10.1716L23.8284 12.8284C24.5786 13.5786 25.596 14 26.6569 14H39C41.2091 14 43 15.7909 43 18V36C43 38.2091 41.2091 40 39 40H9C6.79086 40 5 38.2091 5 36V13Z"
-          fill={`url(#fb-${uid})`}
+          fill="url(#mytgfs-emblem-fb)"
         />
         <rect x="8" y="13" width="32" height="6" rx="2" fill="#E0F2FE" fillOpacity="0.65" />
         <path
           d="M4 19C4 16.7909 5.79086 15 8 15H40C42.2091 15 44 16.7909 44 19V36C44 38.7614 41.7614 41 39 41H9C6.23858 41 4 38.7614 4 36V19Z"
-          fill={`url(#ff-${uid})`}
+          fill="url(#mytgfs-emblem-ff)"
         />
         <path
           d="M8 16H40C41.6569 16 43 17.3431 43 19V19.5H5V19C5 17.3431 6.34315 16 8 16Z"
@@ -144,13 +293,7 @@ export const RichFileTypeEmblem: React.FC<{
   if (category === 'image') {
     return (
       <svg viewBox="0 0 48 48" fill="none" className={`${dims} shrink-0`} aria-hidden="true">
-        <defs>
-          <linearGradient id={`img-${uid}`} x1="6" y1="6" x2="42" y2="42" gradientUnits="userSpaceOnUse">
-            <stop offset="0%" stopColor="#10B981" />
-            <stop offset="100%" stopColor="#047857" />
-          </linearGradient>
-        </defs>
-        <rect x="6" y="6" width="36" height="36" rx="10" fill={`url(#img-${uid})`} />
+        <rect x="6" y="6" width="36" height="36" rx="10" fill="url(#mytgfs-emblem-img)" />
         <circle cx="17.5" cy="17.5" r="3.5" fill="#D1FAE5" />
         <path
           d="M8 34L17.5 24.5C18.6 23.4 20.4 23.4 21.5 24.5L27 30L32.5 24.5C33.6 23.4 35.4 23.4 36.5 24.5L40 28V35C40 37.7614 37.7614 40 35 40H13C10.2386 40 8 37.7614 8 35V34Z"
@@ -164,13 +307,7 @@ export const RichFileTypeEmblem: React.FC<{
   if (category === 'video') {
     return (
       <svg viewBox="0 0 48 48" fill="none" className={`${dims} shrink-0`} aria-hidden="true">
-        <defs>
-          <linearGradient id={`vid-${uid}`} x1="6" y1="6" x2="42" y2="42" gradientUnits="userSpaceOnUse">
-            <stop offset="0%" stopColor="#F59E0B" />
-            <stop offset="100%" stopColor="#B45309" />
-          </linearGradient>
-        </defs>
-        <rect x="6" y="6" width="36" height="36" rx="10" fill={`url(#vid-${uid})`} />
+        <rect x="6" y="6" width="36" height="36" rx="10" fill="url(#mytgfs-emblem-vid)" />
         <path
           d="M20 16.8C20 15.58 21.35 14.84 22.38 15.5L32.58 22.02C33.52 22.62 33.52 24.02 32.58 24.62L22.38 31.14C21.35 31.8 20 31.06 20 29.84V16.8Z"
           fill="#FEF3C7"
@@ -185,13 +322,7 @@ export const RichFileTypeEmblem: React.FC<{
   if (category === 'audio') {
     return (
       <svg viewBox="0 0 48 48" fill="none" className={`${dims} shrink-0`} aria-hidden="true">
-        <defs>
-          <linearGradient id={`aud-${uid}`} x1="6" y1="6" x2="42" y2="42" gradientUnits="userSpaceOnUse">
-            <stop offset="0%" stopColor="#8B5CF6" />
-            <stop offset="100%" stopColor="#4C1D95" />
-          </linearGradient>
-        </defs>
-        <rect x="6" y="6" width="36" height="36" rx="10" fill={`url(#aud-${uid})`} />
+        <rect x="6" y="6" width="36" height="36" rx="10" fill="url(#mytgfs-emblem-aud)" />
         <rect x="13" y="21" width="3.2" height="10" rx="1.6" fill="#EDE9FE" />
         <rect x="18.5" y="15" width="3.2" height="19" rx="1.6" fill="#DDD6FE" />
         <rect x="24" y="12" width="3.2" height="24" rx="1.6" fill="#FFFFFF" />
@@ -204,15 +335,9 @@ export const RichFileTypeEmblem: React.FC<{
   if (category === 'pdf') {
     return (
       <svg viewBox="0 0 48 48" fill="none" className={`${dims} shrink-0`} aria-hidden="true">
-        <defs>
-          <linearGradient id={`pdf-${uid}`} x1="8" y1="5" x2="40" y2="43" gradientUnits="userSpaceOnUse">
-            <stop offset="0%" stopColor="#F43F5E" />
-            <stop offset="100%" stopColor="#BE123C" />
-          </linearGradient>
-        </defs>
         <path
           d="M10 9C10 6.79086 11.7909 5 14 5H29.1716C30.2324 5 31.2499 5.42143 32 6.17157L37.8284 12C38.5786 12.7501 39 13.7676 39 14.8284V39C39 41.2091 37.2091 43 35 43H14C11.7909 43 10 41.2091 10 39V9Z"
-          fill={`url(#pdf-${uid})`}
+          fill="url(#mytgfs-emblem-pdf)"
         />
         <path d="M29 5.5V12C29 13.6569 30.3431 15 32 15H38.5" fill="#FFE4E6" fillOpacity="0.4" />
         <rect x="15" y="21" width="18" height="2.4" rx="1.2" fill="#FFE4E6" />
@@ -225,13 +350,7 @@ export const RichFileTypeEmblem: React.FC<{
   // Archive / Document
   return (
     <svg viewBox="0 0 48 48" fill="none" className={`${dims} shrink-0`} aria-hidden="true">
-      <defs>
-        <linearGradient id={`arch-${uid}`} x1="6" y1="6" x2="42" y2="42" gradientUnits="userSpaceOnUse">
-          <stop offset="0%" stopColor="#475569" />
-          <stop offset="100%" stopColor="#1E293B" />
-        </linearGradient>
-      </defs>
-      <rect x="6" y="6" width="36" height="36" rx="10" fill={`url(#arch-${uid})`} />
+      <rect x="6" y="6" width="36" height="36" rx="10" fill="url(#mytgfs-emblem-arch)" />
       <rect x="21" y="9" width="6" height="4" rx="1" fill="#CBD5E1" />
       <rect x="21" y="15" width="6" height="4" rx="1" fill="#94A3B8" />
       <rect x="21" y="21" width="6" height="4" rx="1" fill="#CBD5E1" />
@@ -239,5 +358,4 @@ export const RichFileTypeEmblem: React.FC<{
       <circle cx="24" cy="32.5" r="1.5" fill="#E2E8F0" />
     </svg>
   );
-};
-
+});

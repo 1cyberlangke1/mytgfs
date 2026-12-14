@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { Download, Folder, HardDrive, ImageIcon, Maximize2, Minimize2, Music, X } from 'lucide-react';
 import { motion } from 'motion/react';
 import type { FileItem, Locale } from '../types';
@@ -53,13 +53,31 @@ export const FilePreviewModal: React.FC<FilePreviewModalProps> = (p) => {
   const { file, allFiles, t, locale, onClose, onDownload, streamOverride, actionLabel, canDownload = true } = p;
   const [imgZoomed, setImgZoomed] = useState(false);
   const [imgFailed, setImgFailed] = useState(false);
+  const [sidebarThumbFailed, setSidebarThumbFailed] = useState(false);
   // 图片先显示缩略图：原图动辄几 MB，而桌面壳与安卓 WebView 都会整份读进内存
   const [showOriginal, setShowOriginal] = useState(false);
+  const videoRef = useRef<HTMLVideoElement | null>(null);
+  const audioRef = useRef<HTMLAudioElement | null>(null);
 
   useEffect(() => {
     setImgZoomed(false);
     setImgFailed(false);
+    setSidebarThumbFailed(false);
     setShowOriginal(false);
+    const v = videoRef.current;
+    const a = audioRef.current;
+    return () => {
+      for (const el of [v, a]) {
+        if (!el) continue;
+        try {
+          el.pause();
+          el.removeAttribute('src');
+          el.load();
+        } catch {
+          // ignore cleanup errors in non-media environments
+        }
+      }
+    };
   }, [file?.id]);
 
   if (!file) return null;
@@ -111,7 +129,7 @@ export const FilePreviewModal: React.FC<FilePreviewModalProps> = (p) => {
           <div className="lg:col-span-8 p-6 bg-slate-50 dark:bg-slate-950/60 border-b lg:border-b-0 lg:border-e border-slate-200 dark:border-slate-800 flex flex-col justify-between min-h-[340px]">
             <div className="flex items-center justify-between mb-3">
               <span className="text-xs font-medium text-slate-500 dark:text-slate-400">{t.files.detailPreviewHeading}</span>
-              {isImage && (
+              {isImage && !inlineTooBig && (
                 <Button
                   type="button"
                   variant="outline"
@@ -125,7 +143,7 @@ export const FilePreviewModal: React.FC<FilePreviewModalProps> = (p) => {
                   {showOriginal ? t.preview.showThumbnail : t.preview.showOriginal}
                 </Button>
               )}
-              {isImage && (
+              {isImage && !inlineTooBig && (
                 <Button type="button" variant="outline" size="sm" onClick={() => setImgZoomed((z) => !z)}>
                   {imgZoomed ? <Minimize2 className="w-3.5 h-3.5" /> : <Maximize2 className="w-3.5 h-3.5" />}
                   <span>{imgZoomed ? '100%' : t.files.detailZoom}</span>
@@ -133,8 +151,11 @@ export const FilePreviewModal: React.FC<FilePreviewModalProps> = (p) => {
               )}
             </div>
 
-            {isImage && (
-              <div className="relative flex-1 flex items-center justify-center rounded-lg overflow-hidden bg-slate-900/5 dark:bg-slate-900 border border-slate-200/80 dark:border-slate-800 min-h-[260px]">
+            {isImage &&
+              (inlineTooBig ? (
+                tooBigCard
+              ) : (
+                <div className="relative flex-1 flex items-center justify-center rounded-lg overflow-hidden bg-slate-900/5 dark:bg-slate-900 border border-slate-200/80 dark:border-slate-800 min-h-[260px]">
                 {file.previewUrl && !imgFailed ? (
                   <img
                     src={imgSrc}
@@ -177,7 +198,7 @@ export const FilePreviewModal: React.FC<FilePreviewModalProps> = (p) => {
                   </div>
                 )}
               </div>
-            )}
+              ))}
 
             {file.category === 'audio' &&
               (inlineTooBig ? (
@@ -195,7 +216,7 @@ export const FilePreviewModal: React.FC<FilePreviewModalProps> = (p) => {
                       </p>
                     </div>
                   </div>
-                  <audio controls preload="metadata" src={streamUrl} aria-label={t.files.detailPlay} className="w-full">
+                  <audio ref={audioRef} controls preload="metadata" src={streamUrl} aria-label={t.files.detailPlay} className="w-full">
                     {t.preview.noInlinePlayback}
                   </audio>
                 </div>
@@ -206,7 +227,7 @@ export const FilePreviewModal: React.FC<FilePreviewModalProps> = (p) => {
                 tooBigCard
               ) : (
                 <div className="flex-1 flex flex-col rounded-lg bg-slate-900 border border-slate-800 overflow-hidden">
-                  <video controls preload="metadata" playsInline src={streamUrl} aria-label={t.files.detailPlay} className="w-full max-h-[360px] bg-black">
+                  <video ref={videoRef} controls preload="metadata" playsInline src={streamUrl} aria-label={t.files.detailPlay} className="w-full max-h-[360px] bg-black">
                     {t.preview.noInlinePlayback}
                   </video>
                 </div>
@@ -234,14 +255,14 @@ export const FilePreviewModal: React.FC<FilePreviewModalProps> = (p) => {
 
           {/* 元信息：缩略图（可选）+ 分类/大小/修改时间/路径；裂图后不再渲染 */}
           <div className="lg:col-span-4 p-6 flex flex-col space-y-4">
-            {file.thumbnailUrl && !imgFailed && (
+            {file.thumbnailUrl && !sidebarThumbFailed && (
               <div>
                 <span className="block text-xs text-slate-500 dark:text-slate-400 mb-1.5">{t.files.detailThumbnail}</span>
                 <img
                   src={file.thumbnailUrl}
                   alt={`${file.name} thumbnail`}
                   referrerPolicy="no-referrer"
-                  onError={() => setImgFailed(true)}
+                  onError={() => setSidebarThumbFailed(true)}
                   className="w-24 h-16 object-cover rounded-lg border border-slate-200 dark:border-slate-800"
                 />
               </div>

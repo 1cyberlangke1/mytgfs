@@ -115,4 +115,20 @@ describe('uploadFile 分片直发 Blob', () => {
     expect(thumb!.init?.body).toBeInstanceOf(Blob);
     expect((thumb!.init!.body as Blob).size).toBe(5);
   });
+
+  it('putChunk 在分片完成与中止时对等清理 abort 监听', async () => {
+    const chunkSize = 4 << 20;
+    const file = new File([new Uint8Array(chunkSize + 10)], 'big.bin', { type: 'application/octet-stream' });
+    const ctl = new AbortController();
+    const addSpy = vi.spyOn(ctl.signal, 'addEventListener');
+    const removeSpy = vi.spyOn(ctl.signal, 'removeEventListener');
+
+    await uploadFile('v1', '/', '', 'big.bin', file, undefined, ctl.signal);
+
+    expect(addSpy).toHaveBeenCalledTimes(2);
+    expect(removeSpy).toHaveBeenCalledTimes(2);
+    expect(removeSpy.mock.calls[0]?.[0]).toBe('abort');
+    expect(removeSpy.mock.calls[0]?.[1]).toBe(addSpy.mock.calls[0]?.[1]);
+    expect(removeSpy.mock.calls[1]?.[1]).toBe(addSpy.mock.calls[1]?.[1]);
+  });
 });
