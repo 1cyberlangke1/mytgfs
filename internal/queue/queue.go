@@ -710,6 +710,45 @@ func (q *Queue) Pending() int {
 	return n
 }
 
+// PendingKind 返回指定类型排队中或执行中的任务数。
+//
+// 输入：kind 任务类型（upload/mkdir/rename/remove/copy）
+// 输出：状态为 queued 或 running 且类型匹配的任务条数
+// 预期：读库失败返回 0，不阻断托盘提示刷新
+func (q *Queue) PendingKind(kind string) int {
+	var n int
+	_ = q.db.QueryRow(
+		`SELECT COUNT(*) FROM jobs WHERE kind = ? AND state IN (?, ?)`,
+		kind, stateQueued, stateRunning).Scan(&n)
+	return n
+}
+
+// ActiveUploads 返回执行中的上传任务，附带内存里的字节进度。
+//
+// 输入：无
+// 输出：state=running 且 kind=upload 的任务，按 id 升序；读库失败返回 nil
+// 预期：只供进度展示读取，不改变队列状态；Done/Size 来自 Report
+func (q *Queue) ActiveUploads() []Item {
+	rows, err := q.db.Query(
+		`SELECT id, volume, kind, name, state, attempt, err FROM jobs
+WHERE kind = ? AND state = ? ORDER BY id`,
+		KindUpload, stateRunning)
+	if err != nil {
+		return nil
+	}
+	defer rows.Close()
+	var out []Item
+	for rows.Next() {
+		var it Item
+		if err := rows.Scan(&it.ID, &it.Volume, &it.Kind, &it.Name, &it.State, &it.Attempt, &it.Err); err != nil {
+			return out
+		}
+		it.Done, it.Size = q.progressOf(it.ID)
+		out = append(out, it)
+	}
+	return out
+}
+
 // signal 唤醒所有空闲工作协程。
 //
 // 输入：无

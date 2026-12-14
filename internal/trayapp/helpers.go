@@ -8,6 +8,7 @@ package trayapp
 import (
 	"fmt"
 	"net/url"
+	"strings"
 
 	"mytgfs/internal/i18n"
 )
@@ -50,6 +51,89 @@ func humanBytes(n int64) string {
 		return fmt.Sprintf("%d %s", n, units[i])
 	}
 	return fmt.Sprintf("%.1f %s", f, units[i])
+}
+
+// utf16Units 返回字符串在 UTF-16 下的码元数。
+//
+// 输入：s 任意 UTF-8 字符串
+// 输出：BMP 字符计 1，星形平面字符计 2
+// 预期：对齐 Windows 托盘 szTip 的 127 单元上限
+func utf16Units(s string) int {
+	n := 0
+	for _, r := range s {
+		if r > 0xFFFF {
+			n += 2
+		} else {
+			n++
+		}
+	}
+	return n
+}
+
+// truncateUnits 把字符串截到最多 limit 个 UTF-16 单元并补省略号。
+//
+// 输入：s 原文；limit 允许的总单元数（含省略号）
+// 输出：不产生半个代理对的截断结果
+// 预期：limit <= 0 返回空串；原文不超限时原样返回
+func truncateUnits(s string, limit int) string {
+	if limit <= 0 {
+		return ""
+	}
+	if utf16Units(s) <= limit {
+		return s
+	}
+	var b strings.Builder
+	used := 0
+	for _, r := range s {
+		w := 1
+		if r > 0xFFFF {
+			w = 2
+		}
+		// 留一个单元给省略号
+		if used+w > limit-1 {
+			break
+		}
+		b.WriteRune(r)
+		used += w
+	}
+	return b.String() + "…"
+}
+
+// clampTooltip 把多行内容压进 UTF-16 单元上限。
+//
+// 输入：lines 每行文本；limit 最大单元数（不含结尾 NUL）
+// 输出：换行拼接的文本，超限处按字符边界截断并补省略号
+// 预期：Windows szTip 只有 128 个单元，超长会被封装层砍在行中间
+func clampTooltip(lines []string, limit int) string {
+	var b strings.Builder
+	used := 0
+	for _, line := range lines {
+		if line == "" {
+			continue
+		}
+		sep := 0
+		if used > 0 {
+			sep = 1
+		}
+		room := limit - used - sep
+		if room <= 0 {
+			break
+		}
+		if utf16Units(line) > room {
+			if sep == 1 {
+				b.WriteByte('\n')
+			}
+			b.WriteString(truncateUnits(line, room))
+			break
+		}
+		if sep == 1 {
+			b.WriteByte('\n')
+			used++
+		}
+		b.WriteString(line)
+		used += utf16Units(line)
+	}
+	return b.String()
 }
 
 // stateCode 把托盘状态语言包键映射成机器可读代码。

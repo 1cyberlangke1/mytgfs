@@ -366,6 +366,48 @@ func TestRetryAfter(t *testing.T) {
 	}
 }
 
+// TestActiveUploadsOnlyRunningUploads 只返回执行中的上传任务，并带字节进度。
+func TestActiveUploadsOnlyRunningUploads(t *testing.T) {
+	q := newTestQueue(t, 1)
+	started := make(chan struct{}, 1)
+	release := make(chan struct{})
+	q.SetHandler(func(_ context.Context, j Job) error {
+		if j.Kind == KindUpload {
+			started <- struct{}{}
+			<-release
+		}
+		return nil
+	})
+	first, err := q.Enqueue(t.Context(), Job{Volume: "demo", Kind: KindUpload, Name: "a.bin"})
+	if err != nil {
+		t.Fatalf("enqueue first: %v", err)
+	}
+	<-started
+	second, err := q.Enqueue(t.Context(), Job{Volume: "demo2", Kind: KindUpload, Name: "b.bin"})
+	if err != nil {
+		t.Fatalf("enqueue second: %v", err)
+	}
+	q.Report(first, 2<<20, 4<<20)
+
+	got := q.ActiveUploads()
+	if len(got) != 1 || got[0].ID != first {
+		t.Fatalf("active = %+v, 期望只有 %d", got, first)
+	}
+	if got[0].Done != 2<<20 || got[0].Size != 4<<20 {
+		t.Fatalf("progress = %d/%d, 期望 %d/%d", got[0].Done, got[0].Size, int64(2<<20), int64(4<<20))
+	}
+
+	close(release)
+	for _, id := range []int64{first, second} {
+		if err := q.Wait(t.Context(), id); err != nil {
+			t.Fatalf("wait %d: %v", id, err)
+		}
+	}
+	if left := q.ActiveUploads(); len(left) != 0 {
+		t.Fatalf("结束后 active = %+v, 期望空", left)
+	}
+}
+
 // TestSnapshotOrderAndPending 快照按提交升序，Pending 统计排队与执行中。
 func TestSnapshotOrderAndPending(t *testing.T) {
 	q := newTestQueue(t, 1)

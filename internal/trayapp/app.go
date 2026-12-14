@@ -36,6 +36,7 @@ import (
 	"mytgfs/internal/web"
 	"net/http"
 	"os"
+	"path"
 	"runtime"
 	"strings"
 	"sync"
@@ -878,45 +879,124 @@ func Run(opts Options) error {
 		}
 	})
 
-	// 托盘悬浮提示：状态 + 每卷占用 + 正在跑的任务，每 5 秒刷新
-	tooltipText := func() string {
+	// 托盘悬浮提示：状态 + 实时上传进度 + 每卷占用。
+	// 上传行每秒采样一次算速度；占用要扫全卷，缓存 5 秒，避免每秒全量 SUM。
+	type tipSample struct {
+		done int64
+		at   time.Time
+	}
+	var (
+		tipMu     sync.Mutex
+		usage     []string
+		usageAt   time.Time
+		upSamples = make(map[int64]tipSample)
+	)
+	// usageLines 返回状态与每卷占用；调用方必须持有 tipMu。
+	usageLines := func() []string {
+		if usage != nil && time.Since(usageAt) < 5*time.Second {
+			return usage
+		}
 		stateMu.Lock()
 		st := connText
 		stateMu.Unlock()
 		lines := []string{st}
-		vs := reg.Snapshot()
-		var downloads, queued int
-		for _, v := range vs {
-			if children, lerr := v.idx.Children(rootCtx, 0); lerr == nil {
-				used, uerr := v.idx.Used(rootCtx)
-				if uerr != nil {
-					// 读库失败不冒充 0 字节：日志留痕，提示里容量显示「未知」
-					logging.Warn("log.volume_warn", uerr, v.name)
-					used = -1
-				}
-				if used < 0 {
-					lines = append(lines, fmt.Sprintf(i18n.T("tray.tip.vol_unknown"), v.name, len(children)))
-				} else {
-					lines = append(lines, fmt.Sprintf(i18n.T("tray.tip.vol"), v.name, len(children), humanBytes(used)))
-				}
+		for _, v := range reg.Snapshot() {
+			children, lerr := v.idx.Children(rootCtx, 0)
+			if lerr != nil {
+				continue
 			}
+			used, uerr := v.idx.Used(rootCtx)
+			if uerr != nil {
+				// 读库失败不冒充 0 字节：日志留痕，提示里容量显示「未知」
+				logging.Warn("log.volume_warn", uerr, v.name)
+				used = -1
+			}
+			if used < 0 {
+				lines = append(lines, fmt.Sprintf(i18n.T("tray.tip.vol_unknown"), v.name, len(children)))
+			} else {
+				lines = append(lines, fmt.Sprintf(i18n.T("tray.tip.vol"), v.name, len(children), humanBytes(used)))
+			}
+		}
+		usage, usageAt = lines, time.Now()
+		return usage
+	}
+	tooltipText := func() string {
+		tipMu.Lock()
+		defer tipMu.Unlock()
+		lines := append([]string(nil), usageLines()...)
+		now := time.Now()
+		var (
+			uploadLines []string
+			downloads   int
+			others      int
+		)
+		active := make(map[int64]bool)
+		for _, v := range reg.Snapshot() {
 			if v.fsys == nil {
 				continue
 			}
-			downloads += len(v.fsys.Transfers())
-			if q := v.fsys.Queue(); q != nil {
-				queued += q.Pending()
+			// 只有真正取文件的记录才算下载：媒体播放读取（stream）不计入
+			for _, t := range v.fsys.Transfers() {
+				if t.Kind != vfs.TransferStream {
+					downloads++
+				}
+			}
+			q := v.fsys.Queue()
+			if q == nil {
+				continue
+			}
+			if rest := q.Pending() - q.PendingKind(queue.KindUpload); rest > 0 {
+				others += rest
+			}
+			for _, it := range q.ActiveUploads() {
+				if it.Size <= 0 {
+					continue
+				}
+				active[it.ID] = true
+				var speed int64
+				if prev, ok := upSamples[it.ID]; ok {
+					if dt := now.Sub(prev.at).Seconds(); dt > 0 && it.Done >= prev.done {
+						speed = int64(float64(it.Done-prev.done) / dt)
+					}
+				}
+				upSamples[it.ID] = tipSample{done: it.Done, at: now}
+				name := path.Base(it.Name)
+				if speed > 0 {
+					uploadLines = append(uploadLines, fmt.Sprintf(i18n.T("tray.tip.upload_speed"),
+						name, humanBytes(it.Done), humanBytes(it.Size), humanBytes(speed)))
+				} else {
+					uploadLines = append(uploadLines, fmt.Sprintf(i18n.T("tray.tip.upload"),
+						name, humanBytes(it.Done), humanBytes(it.Size)))
+				}
 			}
 		}
-		if downloads > 0 || queued > 0 {
-			lines = append(lines, fmt.Sprintf(i18n.T("tray.tip.tasks"), downloads, queued))
+		for id := range upSamples {
+			if !active[id] {
+				delete(upSamples, id)
+			}
 		}
-		return strings.Join(lines, "\n")
+		lines = append(lines, uploadLines...)
+		var parts []string
+		if downloads > 0 {
+			parts = append(parts, fmt.Sprintf(i18n.T("tray.tip.downloads"), downloads))
+		}
+		if others > 0 {
+			parts = append(parts, fmt.Sprintf(i18n.T("tray.tip.others"), others))
+		}
+		if len(parts) > 0 {
+			lines = append(lines, strings.Join(parts, " · "))
+		}
+		return clampTooltip(lines, 127)
 	}
 	wg.Go(func() {
-		tick := time.Tick(5 * time.Second)
+		tick := time.Tick(time.Second)
+		last := ""
 		for {
-			uiUpdate(func() { sysTray.SetTooltip(tooltipText()) })
+			if text := tooltipText(); text != last {
+				last = text
+				tip := text
+				uiUpdate(func() { sysTray.SetTooltip(tip) })
+			}
 			select {
 			case <-rootCtx.Done():
 				return

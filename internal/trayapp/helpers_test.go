@@ -136,6 +136,28 @@ func TestHumanBytes(t *testing.T) {
 	}
 }
 
+// TestClampTooltip 按 UTF-16 单元截断多行提示，代理对不被拆开。
+func TestClampTooltip(t *testing.T) {
+	cases := []struct {
+		name  string
+		lines []string
+		limit int
+		want  string
+	}{
+		{"原样", []string{"abc", "de"}, 6, "abc\nde"},
+		{"跨行截断", []string{"abc", "def"}, 6, "abc\nd…"},
+		{"中文按一单元", []string{"已连接", "sezhijian"}, 4, "已连接"},
+		{"代理对不拆", []string{"😀😀😀"}, 5, "😀😀…"},
+		{"空行跳过", []string{"", "a", ""}, 1, "a"},
+		{"零上限", []string{"a"}, 0, ""},
+	}
+	for _, c := range cases {
+		if got := clampTooltip(c.lines, c.limit); got != c.want {
+			t.Errorf("%s: clampTooltip = %q，期望 %q", c.name, got, c.want)
+		}
+	}
+}
+
 // TestStateCode 状态机器码与状态条配色解耦，未知键回落 starting。
 func TestStateCode(t *testing.T) {
 	cases := map[string]string{
