@@ -58,7 +58,7 @@
     "languageLabel": "Language",
     "quitLabel": "Quit app",
     "quitTitle": "Quit app?",
-    "quitDesc": "The app will exit. Reopen it later from the menu or shortcut.",
+    "quitDesc": "Background sync and transfers will stop.",
     "quitConfirm": "Quit app"
   },
   "header": {
@@ -131,6 +131,7 @@
     "clearSearch": "Clear",
     "sortByLabel": "Sort",
     "pageSize": "Per page",
+    "pageSizeOption": "{n} / page",
     "shortcutMoveUp": "Move cursor up",
     "shortcutMoveDown": "Move cursor down",
     "shortcutMoveLeft": "Move cursor left",
@@ -270,9 +271,8 @@
   },
   "settings": {
     "title": "Settings",
+    "generalTitle": "General",
     "savingBtn": "Saving...",
-    "boolOn": "On",
-    "boolOff": "Off",
     "invalidNumber": "{field} must be an integer",
     "invalidRange": "{field} must be between {min} and {max}",
     "invalidOption": "{field} must be one of {options}",
@@ -281,24 +281,24 @@
     "savedCard": "Saved",
     "autostartTitle": "Startup",
     "autostartLabel": "Start on login",
-    "autostartHint": "Runs in the tray right after you log in; turn it off to start it manually",
+    "autostartHint": "Start minimized to the system tray on login",
     "shortcutsTitle": "Keyboard shortcuts",
-    "shortcutsHint": "Click a key, then press the new combo. Esc cancels; use the reset button to get Esc back",
+    "shortcutsHint": "Click a key, then press the new combo. Esc cancels",
     "shortcutListening": "Press keys…",
     "shortcutReset": "Reset",
     "shortcutResetAll": "Reset all",
     "shortcutConflict": "\"{key}\" is already used by {action}",
     "notificationsTitle": "Notifications",
     "notifyTransferCompleteLabel": "Transfer complete notifications",
-    "notifyTransferCompleteHint": "Send a system notification when uploads or downloads finish",
-    "notifyAndroidProgressLabel": "Show transfer progress in notification bar",
-    "notifyAndroidProgressHint": "Display live upload and download progress in the Android notification shade",
+    "notifyTransferCompleteHint": "",
+    "notifyAndroidProgressLabel": "Notification bar progress",
+    "notifyAndroidProgressHint": "",
     "thumbnailsTitle": "Media & thumbnails",
-    "backfillThumbOnDownloadLabel": "Auto-generate missing thumbnails on download",
-    "backfillThumbOnDownloadHint": "Automatically create lightweight thumbnails when downloading images or videos that lack one",
+    "backfillThumbOnDownloadLabel": "Auto-generate missing thumbnails",
+    "backfillThumbOnDownloadHint": "Generate thumbnails when downloading images or videos without one",
     "lightweightModeTitle": "Window & memory",
     "lightweightModeLabel": "Lightweight Mode",
-    "lightweightModeHint": "Releases ~100 MB of memory 1 minute after closing the window; tray, background sync, and transfers keep running, and the page reloads when reopened"
+    "lightweightModeHint": "Frees ~100 MB 1 min after closing the window; background sync and transfers keep running"
   },
   "settingSections": {
     "web": "Panel",
@@ -309,7 +309,7 @@
   },
   "settingLabels": {
     "web.port": "Panel port",
-    "telegram.proxy": "SOCKS5 proxy (host:port, empty = direct)",
+    "telegram.proxy": "SOCKS5 proxy",
     "mount.auto_sync": "Auto sync",
     "mount.sync_seconds": "Auto sync interval (s)",
     "mount.download_parallel": "Download connections",
@@ -319,14 +319,15 @@
     "downloads.dir": "Download directory"
   },
   "settingHints": {
-    "web.port": "0 uses default 8720; falls back to a random port if busy",
-    "mount.auto_sync": "When off, channel changes are not pulled; local actions still persist immediately",
-    "mount.sync_seconds": "0 means 15s default, negative disables auto sync",
-    "mount.download_parallel": "One MTProto connection cannot saturate the link; uploads and downloads share the pool, around 8 works best",
-    "mount.upload_parallel": "Lower it on slow links to avoid FLOOD_WAIT",
-    "mount.read_chunk_mb": "Larger means fewer requests but worse on slow links; takes effect immediately",
-    "log.level": "debug logs every remote fetch; enable only while diagnosing",
-    "downloads.dir": "Defaults to data/downloads; relative paths resolve against the config file, absolute paths are allowed"
+    "web.port": "0 uses default 8720; picks another port if busy",
+    "telegram.proxy": "host:port; leave empty for direct connection",
+    "mount.auto_sync": "Stop pulling channel changes automatically when off",
+    "mount.sync_seconds": "0 uses default 15s; negative disables auto sync",
+    "mount.download_parallel": "Around 8 works best; shared by uploads and downloads",
+    "mount.upload_parallel": "Lower on slow links to reduce rate limits",
+    "mount.read_chunk_mb": "Larger means fewer requests; lower on slow links",
+    "log.level": "Switch to debug only while diagnosing",
+    "downloads.dir": "Absolute path or relative to the config directory"
   },
   "volume": {
     "createBtn": "New volume",

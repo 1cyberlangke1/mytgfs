@@ -10,7 +10,6 @@ import {
 import type { Translations } from '../utils/i18n';
 import type { ShortcutMap } from '../utils/shortcuts';
 import { sourcesFromFiles, type UploadSource } from '../utils/uploadPlan';
-import { runViewTransition } from '../utils/viewTransition';
 import { useFilesViewPrefs } from '../hooks/useFilesViewPrefs';
 import { useFilesKeyboard } from '../hooks/useFilesKeyboard';
 import { useFilesDragDrop } from '../hooks/useFilesDragDrop';
@@ -160,13 +159,12 @@ export const FilesView: React.FC<FilesViewProps> = (p) => {
   };
 
   const openFolder = useCallback(
-    (folderId: string | null) =>
-      runViewTransition(() => {
-        p.onNavigateFolder(folderId);
-        clearSelection();
-        setCurrentPage(1);
-        setSearchQuery('');
-      }),
+    (folderId: string | null) => {
+      p.onNavigateFolder(folderId);
+      clearSelection();
+      setCurrentPage(1);
+      setSearchQuery('');
+    },
     [p.onNavigateFolder, clearSelection]
   );
   const upOneLevel = useCallback(() => {
@@ -264,7 +262,7 @@ export const FilesView: React.FC<FilesViewProps> = (p) => {
   };
 
   return (
-    <div className="stagger space-y-4" onDragOver={onContainerDragOver} onDrop={onDropFiles}>
+    <div className="stagger space-y-4 md:flex-1 md:min-h-0 md:flex md:flex-col" onDragOver={onContainerDragOver} onDrop={onDropFiles}>
       <input ref={fileInputRef} type="file" multiple onChange={onPickInput} className="hidden" aria-label={t.files.uploadFileBtn} />
       <input
         ref={dirInputRef}
@@ -300,7 +298,7 @@ export const FilesView: React.FC<FilesViewProps> = (p) => {
         onOpenDelete={() => setShowDelete(true)}
       />
 
-      <div className="surface-card rounded-xl overflow-hidden">
+      <div className="surface-card rounded-xl overflow-hidden md:flex-1 md:min-h-0 md:flex md:flex-col">
         <FilesToolbar
           t={t}
           locale={locale}

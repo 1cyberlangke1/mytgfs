@@ -125,7 +125,7 @@ export const FileRow = React.memo(function FileRow(p: FileRowProps) {
       onDragLeave={item.isDir ? () => p.onFolderDragLeave() : undefined}
       onDrop={item.isDir ? (e) => p.onFolderDrop(e, item.id) : undefined}
       onMouseDown={() => p.onCursor(item.id)}
-      className={`p-3 md:px-4 md:py-2.5 flex flex-col md:grid md:grid-cols-12 md:items-center gap-2.5 transition-colors ${
+      className={`[contain:layout_style_paint] border-b border-zinc-200/70 dark:border-zinc-800/70 p-3 md:px-4 md:py-0 md:h-14 flex flex-col md:grid md:grid-cols-12 md:items-center gap-2.5 transition-colors ${
         p.isSelected ? 'bg-blue-500/[0.06] dark:bg-blue-500/[0.09]' : 'hover:bg-zinc-50/80 dark:hover:bg-white/[0.02]'
       } ${item.isDir && p.isDropTarget ? 'drop-target' : ''} ${
         p.isCursor ? 'ring-2 ring-inset ring-[#007AFF]/70 dark:ring-[#0A84FF]/70' : ''
@@ -204,16 +204,22 @@ export const FileCard = React.memo(function FileCard(p: FileCardProps) {
       onDragLeave={item.isDir ? () => p.onFolderDragLeave() : undefined}
       onDrop={item.isDir ? (e) => p.onFolderDrop(e, item.id) : undefined}
       onMouseDown={() => p.onCursor(item.id)}
-      className={`rounded-xl border border-zinc-200/80 dark:border-zinc-800/80 bg-zinc-50/40 dark:bg-zinc-900/40 overflow-hidden flex flex-col justify-between transition-all ${
+      className={`[contain:layout_style_paint] rounded-xl border border-zinc-200/80 dark:border-zinc-800/80 bg-zinc-50/40 dark:bg-zinc-900/40 overflow-hidden flex flex-col justify-between transition-colors duration-150 hover:border-zinc-300 dark:hover:border-zinc-700 ${
         p.isSelected ? 'ring-2 ring-blue-500' : ''
       } ${item.isDir && p.isDropTarget ? 'drop-target' : ''} ${
         p.isCursor ? 'ring-2 ring-[#007AFF]/70 dark:ring-[#0A84FF]/70' : ''
       }`}
     >
       <div>
-        <div className="relative h-32 bg-zinc-900/5 dark:bg-black/40 flex items-center justify-center overflow-hidden border-b border-zinc-200/60 dark:border-zinc-800/60">
+        <div
+          onClick={() => p.onNameAction(item)}
+          className="relative h-32 bg-zinc-900/5 dark:bg-black/40 flex items-center justify-center overflow-hidden border-b border-zinc-200/60 dark:border-zinc-800/60 cursor-pointer"
+        >
           {categoryVisual(item, 'lg')}
-          <label className="absolute top-2 start-2 w-8 h-8 inline-flex items-center justify-center cursor-pointer">
+          <label
+            onClick={(e) => e.stopPropagation()}
+            className="absolute top-2 start-2 w-8 h-8 inline-flex items-center justify-center cursor-pointer"
+          >
             <input
               type="checkbox"
               aria-label={p.selectLabel}
@@ -240,7 +246,7 @@ export const FileCard = React.memo(function FileCard(p: FileCardProps) {
         </div>
       </div>
       <div className="px-3 pb-3 flex items-center justify-end gap-1">
-        <RowActions item={item} t={t} canDownload={p.canDownload} withTitle={false} onPreview={p.onPreview} onDownload={p.onDownload} onEdit={p.onEdit} onDelete={p.onDelete} />
+        <RowActions item={item} t={t} canDownload={p.canDownload} withTitle onPreview={p.onPreview} onDownload={p.onDownload} onEdit={p.onEdit} onDelete={p.onDelete} />
       </div>
     </div>
   );

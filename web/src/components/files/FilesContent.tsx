@@ -67,7 +67,7 @@ export const FilesContent: React.FC<FilesContentProps> = (p) => {
     itemCount: pageItems.length,
     rowHeight: isGrid ? GRID_ROW_HEIGHT : LIST_ROW_HEIGHT,
     columns: isGrid ? resolveGridColumns : 1,
-    overscan: isGrid ? 3 : 5,
+    overscan: isGrid ? 4 : 8,
     threshold: VIRTUAL_THRESHOLD,
     externalRef: p.listRef,
     resetKey: `${p.viewMode}-${p.connectionStatus}-${p.visibleCount > 0 ? 1 : 0}`,
@@ -117,59 +117,59 @@ export const FilesContent: React.FC<FilesContentProps> = (p) => {
           </h3>
         </div>
       ) : p.viewMode === 'grid' ? (
-        <motion.div
+        <div
           ref={p.listRef}
-          style={p.springStyle}
           tabIndex={0}
           onKeyDown={p.onListKeyDown}
           aria-keyshortcuts={p.ariaKeyShortcuts}
           aria-label={t.files.colName}
           data-virtualized={virtual.isVirtualized ? 'true' : 'false'}
-          className={`${needsScrollContainer ? 'max-h-[70vh] overflow-y-auto custom-scrollbar ' : ''}will-change-transform outline-none focus-visible:ring-2 focus-visible:ring-blue-500/40 rounded-lg`}
+          className={`${needsScrollContainer ? 'max-h-[70vh] overflow-y-auto ' : ''}md:max-h-none md:flex-1 md:min-h-0 md:overflow-y-auto md:overscroll-y-contain custom-scrollbar outline-none focus-visible:ring-2 focus-visible:ring-blue-500/40 rounded-lg`}
         >
-          {virtual.topSpacerHeight > 0 && <div aria-hidden="true" style={{ height: virtual.topSpacerHeight }} />}
-          <div className={`${virtual.isVirtualized ? '' : 'stagger '}p-4 grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4`}>
-            {visibleSlice.map((item) => (
-              <FileCard
-                key={item.id}
-                item={item}
-                t={t}
-                locale={locale}
-                isSelected={selectedIds.has(item.id)}
-                isCursor={p.cursorId === item.id}
-                isDropTarget={p.dropTargetId === item.id}
-                displaySize={item.isDir ? (directorySizes.get(item.id) ?? 0) : item.size}
-                searchTerm={p.searchTerm}
-                canDownload={p.canDownload}
-                selectLabel={interpolate(t.a11y.selectItem, { name: item.name }, locale)}
-                onToggleSelect={p.onToggleSelectOne}
-                onCursor={p.onCursor}
-                onNameAction={p.onNameAction}
-                onPreview={p.onPreview}
-                onDownload={p.onDownload}
-                onEdit={p.onEdit}
-                onDelete={p.onDelete}
-                onDragStart={p.onDragStart}
-                onFolderDragOver={p.onFolderDragOver}
-                onFolderDragLeave={p.onFolderDragLeave}
-                onFolderDrop={p.onFolderDrop}
-              />
-            ))}
-          </div>
-          {virtual.bottomSpacerHeight > 0 && <div aria-hidden="true" style={{ height: virtual.bottomSpacerHeight }} />}
-        </motion.div>
+          <motion.div style={virtual.isVirtualized ? undefined : p.springStyle}>
+            {virtual.topSpacerHeight > 0 && <div aria-hidden="true" style={{ height: virtual.topSpacerHeight }} />}
+            <div className={`${virtual.isVirtualized ? '' : 'stagger '}p-4 grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4`}>
+              {visibleSlice.map((item) => (
+                <FileCard
+                  key={item.id}
+                  item={item}
+                  t={t}
+                  locale={locale}
+                  isSelected={selectedIds.has(item.id)}
+                  isCursor={p.cursorId === item.id}
+                  isDropTarget={p.dropTargetId === item.id}
+                  displaySize={item.isDir ? (directorySizes.get(item.id) ?? 0) : item.size}
+                  searchTerm={p.searchTerm}
+                  canDownload={p.canDownload}
+                  selectLabel={interpolate(t.a11y.selectItem, { name: item.name }, locale)}
+                  onToggleSelect={p.onToggleSelectOne}
+                  onCursor={p.onCursor}
+                  onNameAction={p.onNameAction}
+                  onPreview={p.onPreview}
+                  onDownload={p.onDownload}
+                  onEdit={p.onEdit}
+                  onDelete={p.onDelete}
+                  onDragStart={p.onDragStart}
+                  onFolderDragOver={p.onFolderDragOver}
+                  onFolderDragLeave={p.onFolderDragLeave}
+                  onFolderDrop={p.onFolderDrop}
+                />
+              ))}
+            </div>
+            {virtual.bottomSpacerHeight > 0 && <div aria-hidden="true" style={{ height: virtual.bottomSpacerHeight }} />}
+          </motion.div>
+        </div>
       ) : (
-        <motion.div
+        <div
           ref={p.listRef}
-          style={p.springStyle}
           tabIndex={0}
           onKeyDown={p.onListKeyDown}
           aria-keyshortcuts={p.ariaKeyShortcuts}
           aria-label={t.files.colName}
           data-virtualized={virtual.isVirtualized ? 'true' : 'false'}
-          className={`${needsScrollContainer ? 'max-h-[70vh] overflow-y-auto custom-scrollbar ' : ''}will-change-transform outline-none focus-visible:ring-2 focus-visible:ring-blue-500/40 rounded-lg`}
+          className={`${needsScrollContainer ? 'max-h-[70vh] overflow-y-auto ' : ''}md:max-h-none md:flex-1 md:min-h-0 md:overflow-y-auto md:overscroll-y-contain custom-scrollbar outline-none focus-visible:ring-2 focus-visible:ring-blue-500/40 rounded-lg`}
         >
-          <div className="sticky top-0 z-10 hidden md:grid md:grid-cols-12 items-center px-4 py-2.5 bg-zinc-50/95 dark:bg-zinc-900/95 backdrop-blur-xs border-b border-zinc-200/80 dark:border-zinc-800/80 text-xs font-medium text-zinc-500 dark:text-zinc-400">
+          <div className="sticky top-0 z-10 hidden md:grid md:grid-cols-12 items-center px-4 py-2.5 bg-zinc-50 dark:bg-zinc-900 border-b border-zinc-200/80 dark:border-zinc-800/80 text-xs font-medium text-zinc-500 dark:text-zinc-400">
             <div className="col-span-5 flex items-center gap-3">
               <label className="w-6 h-6 inline-flex items-center justify-center cursor-pointer">
                 <input
@@ -189,7 +189,7 @@ export const FilesContent: React.FC<FilesContentProps> = (p) => {
             <div className="col-span-2 text-end pe-4">{t.files.colUpdated}</div>
             <div className="col-span-3 text-end">{t.files.colActions}</div>
           </div>
-          <div className={`${virtual.isVirtualized ? '' : 'stagger '}divide-y divide-zinc-200/70 dark:divide-zinc-800/70`}>
+          <motion.div style={virtual.isVirtualized ? undefined : p.springStyle} className={virtual.isVirtualized ? undefined : 'stagger'}>
             {virtual.topSpacerHeight > 0 && <div aria-hidden="true" style={{ height: virtual.topSpacerHeight }} />}
             {visibleSlice.map((item) => (
               <FileRow
@@ -221,11 +221,11 @@ export const FilesContent: React.FC<FilesContentProps> = (p) => {
               />
             ))}
             {virtual.bottomSpacerHeight > 0 && <div aria-hidden="true" style={{ height: virtual.bottomSpacerHeight }} />}
-          </div>
-        </motion.div>
+          </motion.div>
+        </div>
       )}
 
-      <div className="px-4 py-3 bg-zinc-50/70 dark:bg-zinc-900/40 border-t border-zinc-200/80 dark:border-zinc-800/80 flex flex-col sm:flex-row sm:items-center sm:justify-end gap-3">
+      <div className="shrink-0 px-4 py-3 bg-zinc-50/70 dark:bg-zinc-900/40 border-t border-zinc-200/80 dark:border-zinc-800/80 flex flex-col sm:flex-row sm:items-center sm:justify-end gap-3">
         <div className="flex items-center justify-between sm:justify-end gap-3 shrink-0">
           <span className="text-xs tabular-nums text-zinc-500 dark:text-zinc-400">
             {interpolate(t.files.pageInfo, { page: p.safePage, total: p.totalPages, count: p.visibleCount }, locale)}

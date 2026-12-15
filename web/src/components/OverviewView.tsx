@@ -12,7 +12,6 @@ import {
   RotateCw,
   X,
 } from 'lucide-react';
-import { motion } from 'motion/react';
 import { coverURL } from '../api';
 import type { FileCategory, FileItem, Locale, TransferTask, VolumeInfo } from '../types';
 import {
@@ -24,7 +23,7 @@ import {
 import { formatNumber, formatPercent, formatPlural, interpolate, type Translations } from '../utils/i18n';
 import { BrandEmblemSvg, RichFileTypeEmblem } from './VisualAssets';
 import { CoverDialog } from './CoverDialog';
-import { Button, IOS_SPRING, PlainButton } from './ui';
+import { Button, PlainButton } from './ui';
 
 interface OverviewViewProps {
   t: Translations;
@@ -60,7 +59,7 @@ const CATEGORY_COLORS: Record<FileCategory, string> = {
   folder: '#64748B',
 };
 
-export const OverviewView: React.FC<OverviewViewProps> = (p) => {
+export const OverviewView: React.FC<OverviewViewProps> = React.memo(function OverviewView(p) {
   const { t, locale, volumes, files, transfers, activeVolumeId } = p;
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const [coverTarget, setCoverTarget] = useState<VolumeInfo | null>(null);
@@ -105,11 +104,9 @@ export const OverviewView: React.FC<OverviewViewProps> = (p) => {
             ['summaryTotalUsed', summary.totalBytes, 'summary-total-bytes', Database, 'bg-indigo-500/10 text-indigo-600 dark:text-indigo-400'],
           ] as const
         ).map(([key, value, testId, Icon, tone]) => (
-          <motion.div
+          <div
             key={testId}
-            whileHover={{ y: -2 }}
-            transition={IOS_SPRING}
-            className="surface-card rounded-2xl p-4 sm:p-5 flex items-center justify-between gap-3"
+            className="surface-card [contain:layout_style_paint] rounded-2xl p-4 sm:p-5 flex items-center justify-between gap-3 transition-transform duration-150 ease-out hover:-translate-y-0.5"
           >
             <div className="space-y-1 min-w-0">
               <span className="text-xs font-medium text-zinc-500 dark:text-zinc-400 block truncate">{t.overview[key]}</span>
@@ -124,7 +121,7 @@ export const OverviewView: React.FC<OverviewViewProps> = (p) => {
             <div className={`w-9 h-9 lg:w-10 lg:h-10 rounded-xl flex items-center justify-center shrink-0 ${tone}`}>
               <Icon className="w-4 h-4 lg:w-5 lg:h-5" />
             </div>
-          </motion.div>
+          </div>
         ))}
       </section>
 
@@ -152,11 +149,9 @@ export const OverviewView: React.FC<OverviewViewProps> = (p) => {
                 .filter((seg) => seg.bytes > 0);
 
               return (
-                <motion.div
+                <div
                   key={volume.id}
-                  whileHover={{ y: -3 }}
-                  transition={IOS_SPRING}
-                  className={`surface-card rounded-2xl overflow-hidden flex flex-col justify-between transition-shadow group ${
+                  className={`surface-card [contain:layout_style_paint] rounded-2xl overflow-hidden flex flex-col justify-between transition-[transform,border-color] duration-150 ease-out hover:-translate-y-0.5 group ${
                     isSelected ? 'ring-2 ring-[#007AFF]/70 dark:ring-[#0A84FF]/60' : 'hover:border-zinc-300 dark:hover:border-zinc-700'
                   }`}
                 >
@@ -176,6 +171,7 @@ export const OverviewView: React.FC<OverviewViewProps> = (p) => {
                           alt=""
                           aria-hidden="true"
                           loading="lazy"
+                          decoding="async"
                           onError={(ev) => {
                             ev.currentTarget.style.display = 'none';
                           }}
@@ -194,9 +190,9 @@ export const OverviewView: React.FC<OverviewViewProps> = (p) => {
                         </span>
                       </div>
                       {p.onSetCover && (
-                        <span className="absolute top-2 end-2 inline-flex items-center gap-1 rounded-lg bg-black/45 px-2 py-1 text-[11px] font-medium text-white opacity-0 group-hover:opacity-100 transition-opacity">
+                        <span className="absolute top-2 end-2 inline-flex items-center gap-1 rounded-lg bg-black/45 px-2 py-1 text-[11px] font-medium text-white opacity-85 sm:opacity-0 sm:group-hover:opacity-100 transition-opacity">
                           <Camera className="w-3 h-3" />
-                          {t.volume.coverDialogTitle}
+                          <span className="hidden sm:inline">{t.volume.coverDialogTitle}</span>
                         </span>
                       )}
                     </button>
@@ -205,11 +201,26 @@ export const OverviewView: React.FC<OverviewViewProps> = (p) => {
                         {catTotals.map((seg) => (
                           <div
                             key={seg.cat}
+                            title={`${t.categories[seg.cat]} · ${formatBytes(seg.bytes, 1, locale)} (${formatPercent(seg.pct, locale)})`}
                             className="h-full first:rounded-s-full last:rounded-e-full"
                             style={{ width: `${Math.max(6, seg.pct)}%`, backgroundColor: CATEGORY_COLORS[seg.cat] }}
                           />
                         ))}
                       </div>
+                      {catTotals.length > 0 && (
+                        <div className="mt-2 flex flex-wrap items-center gap-x-2.5 gap-y-1 text-[11px] text-zinc-500 dark:text-zinc-400">
+                          {catTotals.map((seg) => (
+                            <span key={seg.cat} className="inline-flex items-center gap-1">
+                              <span
+                                className="w-2 h-2 rounded-full shrink-0"
+                                style={{ backgroundColor: CATEGORY_COLORS[seg.cat] }}
+                                aria-hidden="true"
+                              />
+                              <span>{t.categories[seg.cat]}</span>
+                            </span>
+                          ))}
+                        </div>
+                      )}
                     </div>
                   </div>
                   <div className="p-4 pt-3 flex items-center justify-between gap-3">
@@ -226,7 +237,7 @@ export const OverviewView: React.FC<OverviewViewProps> = (p) => {
                       <ArrowUpRight className="w-3.5 h-3.5" />
                     </Button>
                   </div>
-                </motion.div>
+                </div>
               );
             })}
           </div>
@@ -338,7 +349,7 @@ export const OverviewView: React.FC<OverviewViewProps> = (p) => {
       />
     </div>
   );
-};
+});
 
 interface TransferRowProps {
   task: TransferTask;

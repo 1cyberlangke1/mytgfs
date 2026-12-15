@@ -19,7 +19,6 @@ import (
 	"github.com/wailsapp/wails/v3/pkg/events"
 
 	"mytgfs/internal/app"
-	"mytgfs/internal/brand"
 	"mytgfs/internal/config"
 	"mytgfs/internal/datadir"
 	"mytgfs/internal/fm"
@@ -66,12 +65,9 @@ type trayRuntime struct {
 	createWinFn    func(targetURL string, hidden bool) (windowHandle, func())
 	revealFallback time.Duration
 	wailsApp       *application.App
-	sysTray        *application.SystemTray
+	tray           platformTray
 
 	ready atomic.Bool
-
-	statusItem *application.MenuItem
-	trayMenu   *application.Menu
 
 	reg *app.VolumeRegistry[*trayVolume]
 
@@ -220,15 +216,6 @@ func newTrayRuntime(opts Options, cfg config.Config, cfgPath string, key []byte)
 		rt.wg.Go(rt.scheduleDebugShow)
 	}
 
-	if runtime.GOOS != "android" {
-		rt.sysTray = rt.wailsApp.SystemTray.New()
-		if runtime.GOOS == "windows" {
-			rt.sysTray.SetIcon(brand.ICO)
-		} else {
-			rt.sysTray.SetIcon(brand.PNG256)
-		}
-	}
-
 	rt.reg = app.NewVolumeRegistry[*trayVolume]()
 	rt.connKey = "tray.state.starting"
 	rt.connText = i18n.T(rt.connKey)
@@ -364,20 +351,11 @@ func (rt *trayRuntime) setState(key string) {
 	rt.stateMu.Lock()
 	rt.connKey, rt.connText = key, text
 	rt.stateMu.Unlock()
-	if rt.sysTray == nil {
+	if rt.tray == nil {
 		return
 	}
-	rt.uiUpdate(func() {
-		// 状态行更新：改 label 后对同一个 menu 调 SetMenu（Wails 官方 mutate 模式），
-		// 不新建菜单、不调用 rebuildMenu，避免打断右键弹菜单。
-		if rt.statusItem != nil {
-			rt.statusItem.SetLabel(text)
-		}
-		if rt.trayMenu != nil {
-			rt.sysTray.SetMenu(rt.trayMenu)
-		}
-		rt.sysTray.SetTooltip("mytgfs · " + text)
-	})
+	rt.tray.SetTooltip("mytgfs · " + text)
+	go rt.rebuildMenu()
 }
 func (rt *trayRuntime) setLastMountErr(err error) {
 	if err == nil {
@@ -418,14 +396,12 @@ func (rt *trayRuntime) run() error {
 	// 连接循环：断网由 gotd 内部无限重连；Run 只在永久错误或 ctx 取消时返回
 	rt.wg.Go(rt.runClientLoop)
 
-	if rt.sysTray != nil {
-		rt.sysTray.SetMenu(rt.buildMenu(rt.readVolumeUsages()))
-		rt.sysTray.OnClick(func() {
-			rt.showWindow()
-		})
-	}
-
 	if runtime.GOOS != "android" {
+		rt.tray = newPlatformTray(rt.wailsApp, rt.showWindow)
+		if rt.tray != nil {
+			defer rt.tray.Close()
+			rt.tray.SetMenu(rt.buildMenuEntries(rt.readVolumeUsages()))
+		}
 		// 定期从配置文件对账：CLI 建卷、手编 config.toml 的外部改动自动被收编
 		rt.wg.Go(rt.startPeriodicReconcile)
 
@@ -436,9 +412,10 @@ func (rt *trayRuntime) run() error {
 	// 主循环起来之后才能安全操作窗口与托盘对象
 	rt.wailsApp.Event.OnApplicationEvent(events.Common.ApplicationStarted, func(*application.ApplicationEvent) {
 		rt.ready.Store(true)
-		if rt.sysTray != nil {
+		if rt.tray != nil {
 			tip, _ := rt.tooltipText()
-			rt.sysTray.SetTooltip(tip)
+			rt.tray.SetTooltip(tip)
+			go rt.rebuildMenu()
 		}
 	})
 

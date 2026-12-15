@@ -49,7 +49,7 @@ interface AppSidebarProps {
 // 输入：当前页签、卷汇总、折叠状态与各回调
 // 输出：可折叠的 motion.aside
 // 预期：点击页签/卷都走回调，不在组件内改全局状态
-export const AppSidebar: React.FC<AppSidebarProps> = ({
+export const AppSidebar: React.FC<AppSidebarProps> = React.memo(function AppSidebar({
   t,
   locale,
   setLocale,
@@ -71,7 +71,7 @@ export const AppSidebar: React.FC<AppSidebarProps> = ({
   themeIconClass,
   ThemeIcon,
   setTheme,
-}) => {
+}) {
   const { Icon: ConnectionIcon, tone: connectionTone, spinning: connectionSpinning } =
     connectionVisual(connectionStatus);
 
@@ -87,7 +87,7 @@ export const AppSidebar: React.FC<AppSidebarProps> = ({
     initial={false}
     animate={{ width: sidebarCollapsed ? 76 : 256 }}
     transition={IOS_SPRING}
-    className="hidden md:flex shrink-0 flex-col border-e border-zinc-200/80 dark:border-zinc-800/80 bg-white/80 dark:bg-[#0C0E14]/90 backdrop-blur-xl sticky top-0 h-screen overflow-hidden"
+    className="hidden md:flex shrink-0 flex-col border-e border-zinc-200/80 dark:border-zinc-800/80 bg-white dark:bg-[#0C0E14] h-full overflow-hidden"
   >
     <CustomScrollArea className="flex-1 h-full" viewportClassName="p-3.5">
       <div className="space-y-5">
@@ -400,4 +400,4 @@ export const AppSidebar: React.FC<AppSidebarProps> = ({
     </CustomScrollArea>
   </motion.aside>
   );
-};
+});

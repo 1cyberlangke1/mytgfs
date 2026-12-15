@@ -13,7 +13,7 @@ interface DownloadsViewProps {
   files: DownloadItem[];
   /** 进行中的下载任务；完成的任务会直接从列表里消失 */
   tasks: DownloadTask[];
-  onRefresh: () => void;
+  onRefresh: () => Promise<void> | void;
   /** 下载目录动作：桌面用文件管理器打开，安卓把文件导出到系统下载目录 */
   dirAction: 'open' | 'export';
   /** names 为空表示处理全部文件；安卓导出时传选中项 */
@@ -27,6 +27,15 @@ interface DownloadsViewProps {
 export const DownloadsView: React.FC<DownloadsViewProps> = (p) => {
   const { t, locale, dir, files, tasks, onRefresh, dirAction, onDirAction, onRemove, onTask, onPreview } = p;
   const [confirming, setConfirming] = useState('');
+  const [refreshing, setRefreshing] = useState(false);
+  const handleRefresh = async () => {
+    setRefreshing(true);
+    try {
+      await onRefresh();
+    } finally {
+      setRefreshing(false);
+    }
+  };
   // exportNames 只在安卓导出模式使用：选中项为空表示导出全部
   const [exportNames, setExportNames] = useState<Set<string>>(() => new Set());
   const totalBytes = files.reduce((acc, f) => acc + f.size, 0);
@@ -64,8 +73,8 @@ export const DownloadsView: React.FC<DownloadsViewProps> = (p) => {
           </p>
         </div>
         <div className="flex flex-wrap items-center gap-2">
-          <Button type="button" variant="outline" onClick={onRefresh}>
-            <RefreshCw className="w-3.5 h-3.5" />
+          <Button type="button" variant="outline" disabled={refreshing} onClick={() => void handleRefresh()}>
+            <RefreshCw className={`w-3.5 h-3.5 ${refreshing ? 'animate-spin' : ''}`} />
             <span>{t.downloads.refreshBtn}</span>
           </Button>
           <Button
@@ -254,7 +263,13 @@ export const DownloadsView: React.FC<DownloadsViewProps> = (p) => {
                     <PlainButton type="button" aria-label={t.downloads.previewBtn} title={t.downloads.previewBtn} onClick={() => onPreview(f.name)}>
                       <Eye className="w-3.5 h-3.5" />
                     </PlainButton>
-                    <PlainButton type="button" aria-label={t.downloads.removeBtn} title={t.downloads.removeBtn} onClick={() => setConfirming(f.name)}>
+                    <PlainButton
+                      type="button"
+                      aria-label={t.downloads.removeBtn}
+                      title={t.downloads.removeBtn}
+                      onClick={() => setConfirming(f.name)}
+                      className="hover:text-red-600 dark:hover:text-red-400"
+                    >
                       <Trash2 className="w-3.5 h-3.5" />
                     </PlainButton>
                   </>

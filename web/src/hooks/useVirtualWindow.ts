@@ -29,7 +29,7 @@ export interface VirtualWindowResult {
 }
 
 interface ViewportMetrics {
-  scrollTop: number;
+  firstRow: number;
   height: number;
   width: number;
   measured: boolean;
@@ -58,8 +58,16 @@ export function useVirtualWindow(options: UseVirtualWindowOptions): VirtualWindo
   const internalRef = useRef<HTMLDivElement | null>(null);
   const containerRef = externalRef ?? internalRef;
 
+  const safeRowHeight = Math.max(1, rowHeight);
+  // 按块步进量化起始行：每滚过 4 行（或 overscan 的一半）才切换一次窗口，避免每滚 56px 就重渲染整表
+  const rowStep = Math.max(1, Math.min(4, Math.floor(overscan / 2)));
+  const quantizeRow = useCallback(
+    (scrollTop: number) => Math.floor(Math.floor(scrollTop / safeRowHeight) / rowStep) * rowStep,
+    [safeRowHeight, rowStep]
+  );
+
   const [metrics, setMetrics] = useState<ViewportMetrics>({
-    scrollTop: 0,
+    firstRow: 0,
     height: 0,
     width: 0,
     measured: false,
@@ -70,16 +78,16 @@ export function useVirtualWindow(options: UseVirtualWindowOptions): VirtualWindo
     if (!el) return;
     const nextHeight = el.clientHeight;
     const nextWidth = el.clientWidth;
-    const nextScrollTop = el.scrollTop;
+    const nextFirstRow = quantizeRow(el.scrollTop);
     setMetrics((prev) =>
       prev.measured &&
       prev.height === nextHeight &&
       prev.width === nextWidth &&
-      prev.scrollTop === nextScrollTop
+      prev.firstRow === nextFirstRow
         ? prev
-        : { scrollTop: nextScrollTop, height: nextHeight, width: nextWidth, measured: true }
+        : { firstRow: nextFirstRow, height: nextHeight, width: nextWidth, measured: true }
     );
-  }, [containerRef]);
+  }, [containerRef, quantizeRow]);
 
   useLayoutEffect(() => {
     measure();
@@ -90,16 +98,11 @@ export function useVirtualWindow(options: UseVirtualWindowOptions): VirtualWindo
     if (!el) return;
 
     const onScroll = () => {
-      const nextScrollTop = el.scrollTop;
-      const nextHeight = el.clientHeight;
-      const nextWidth = el.clientWidth;
+      const nextFirstRow = quantizeRow(el.scrollTop);
       setMetrics((prev) =>
-        prev.measured &&
-        prev.scrollTop === nextScrollTop &&
-        prev.height === nextHeight &&
-        prev.width === nextWidth
+        prev.measured && prev.firstRow === nextFirstRow
           ? prev
-          : { scrollTop: nextScrollTop, height: nextHeight, width: nextWidth, measured: true }
+          : { ...prev, firstRow: nextFirstRow, measured: true }
       );
     };
 
@@ -117,11 +120,10 @@ export function useVirtualWindow(options: UseVirtualWindowOptions): VirtualWindo
       window.removeEventListener('resize', measure);
       observer?.disconnect();
     };
-  }, [containerRef, measure, itemCount, resetKey]);
+  }, [containerRef, measure, itemCount, resetKey, safeRowHeight]);
 
   const resolvedCols = typeof columns === 'function' ? columns(metrics.width) : columns;
   const safeCols = Math.max(1, Math.floor(resolvedCols));
-  const safeRowHeight = Math.max(1, rowHeight);
   const totalRows = Math.ceil(itemCount / safeCols);
   const totalHeight = totalRows * safeRowHeight;
   const aboveThreshold = itemCount >= threshold;
@@ -140,7 +142,7 @@ export function useVirtualWindow(options: UseVirtualWindowOptions): VirtualWindo
       topSpacerHeight = 0;
       bottomSpacerHeight = Math.max(0, (totalRows - endRow) * safeRowHeight);
     } else {
-      const firstVisibleRow = Math.floor(metrics.scrollTop / safeRowHeight);
+      const firstVisibleRow = metrics.firstRow;
       const visibleRowCount = Math.ceil(metrics.height / safeRowHeight);
       const startRow = Math.max(0, firstVisibleRow - overscan);
       const endRow = Math.min(totalRows, firstVisibleRow + visibleRowCount + overscan);
@@ -172,13 +174,14 @@ export function useVirtualWindow(options: UseVirtualWindowOptions): VirtualWindo
       }
 
       el.scrollTop = nextScrollTop;
+      const nextFirstRow = quantizeRow(nextScrollTop);
       setMetrics((prev) =>
-        prev.measured && prev.scrollTop === nextScrollTop
+        prev.measured && prev.firstRow === nextFirstRow
           ? prev
-          : { ...prev, scrollTop: nextScrollTop, measured: true }
+          : { ...prev, firstRow: nextFirstRow, measured: true }
       );
     },
-    [containerRef, itemCount, safeCols, safeRowHeight]
+    [containerRef, itemCount, safeCols, safeRowHeight, quantizeRow]
   );
 
   return {

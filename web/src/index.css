@@ -24,42 +24,69 @@
     outline-color: #0a84ff;
   }
 
-  /* Completely hide ugly native OS/browser scrollbars while keeping full scroll functionality */
-  *,
-  *::before,
-  *::after,
+  /* Hide native scrollbars on document root and explicit custom-scroll viewports (avoid universal * selector recalc overhead) */
   html,
-  body {
+  body,
+  .no-scrollbar {
     scrollbar-width: none !important;
     -ms-overflow-style: none !important;
   }
 
-  *::-webkit-scrollbar,
   html::-webkit-scrollbar,
-  body::-webkit-scrollbar {
+  body::-webkit-scrollbar,
+  .no-scrollbar::-webkit-scrollbar {
     display: none !important;
     width: 0 !important;
     height: 0 !important;
     background: transparent !important;
   }
 
-  /* 需要视觉提示的滚动容器：全局隐藏原生滚动条后，
-     这些列表仍要能看出「还能往下滑」 */
-  .custom-scrollbar {
-    scrollbar-width: thin;
-    scrollbar-color: rgba(113, 113, 122, 0.45) transparent;
+  /* 独立滚动容器的原生合成线程细滚动条：
+     Chromium(WebView2) 一旦设置 scrollbar-width 会忽略 ::-webkit-scrollbar，
+     因此仅在不支持 ::-webkit-scrollbar 的引擎回退 scrollbar-width */
+  @supports not selector(::-webkit-scrollbar) {
+    .custom-scrollbar {
+      scrollbar-width: thin;
+      scrollbar-color: rgba(113, 113, 122, 0.42) transparent;
+    }
   }
 
   .custom-scrollbar::-webkit-scrollbar {
     display: block !important;
-    width: 6px !important;
-    height: 6px !important;
+    width: 10px !important;
+    height: 10px !important;
     background: transparent !important;
   }
 
   .custom-scrollbar::-webkit-scrollbar-thumb {
-    background: rgba(113, 113, 122, 0.45);
-    border-radius: 999px;
+    background: rgba(113, 113, 122, 0.36);
+    border: 3px solid transparent;
+    border-radius: 10px;
+    background-clip: padding-box;
+  }
+
+  .custom-scrollbar::-webkit-scrollbar-thumb:hover {
+    background: rgba(113, 113, 122, 0.62);
+    border: 3px solid transparent;
+    background-clip: padding-box;
+  }
+
+  .dark .custom-scrollbar::-webkit-scrollbar-thumb {
+    background: rgba(161, 161, 170, 0.32);
+    border: 3px solid transparent;
+    background-clip: padding-box;
+  }
+
+  .dark .custom-scrollbar::-webkit-scrollbar-thumb:hover {
+    background: rgba(161, 161, 170, 0.56);
+    border: 3px solid transparent;
+    background-clip: padding-box;
+  }
+
+  .custom-scrollbar::-webkit-scrollbar-button,
+  .custom-scrollbar::-webkit-scrollbar-corner {
+    display: none;
+    background: transparent;
   }
 
   body {
@@ -197,29 +224,29 @@ mark.hit {
   background-color: rgba(0, 122, 255, 0.08);
 }
 
-/* 页签 / 目录切换的连续过渡；减少动态偏好时直接切 */
+/* 独立视图入场动画：纯 CSS 合成层短动画，结束后自动释放 transform，不留常驻合成层 */
+@keyframes view-enter {
+  from {
+    opacity: 0;
+    transform: translateY(5px);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+
 @media (prefers-reduced-motion: no-preference) {
-  ::view-transition-old(root) {
-    animation: vt-fade-out 120ms ease-out;
+  .view-enter {
+    animation: view-enter 220ms cubic-bezier(0.2, 0.9, 0.25, 1) both;
   }
-  ::view-transition-new(root) {
-    animation: vt-fade-in 180ms ease-out;
-  }
-}
-
-@keyframes vt-fade-out {
-  to { opacity: 0; }
-}
-
-@keyframes vt-fade-in {
-  from { opacity: 0; }
 }
 
 /* 列表项入场：容器加 .stagger，直接子元素按顺序依次出现 */
 @keyframes enter-up {
   from {
     opacity: 0;
-    transform: translateY(0.875rem);
+    transform: translateY(0.5rem);
   }
   to {
     opacity: 1;
@@ -230,19 +257,14 @@ mark.hit {
 @media (prefers-reduced-motion: no-preference) {
   /* backwards：延迟期间先按落点前状态绘制；结束后释放 transform，交还元素自身的悬停与布局变换 */
   .stagger > * {
-    animation: enter-up 320ms cubic-bezier(0.22, 0.85, 0.24, 1) backwards;
+    animation: enter-up 220ms cubic-bezier(0.2, 0.9, 0.25, 1) backwards;
   }
   .stagger > *:nth-child(1) { animation-delay: 0ms; }
-  .stagger > *:nth-child(2) { animation-delay: 45ms; }
-  .stagger > *:nth-child(3) { animation-delay: 90ms; }
-  .stagger > *:nth-child(4) { animation-delay: 135ms; }
-  .stagger > *:nth-child(5) { animation-delay: 180ms; }
-  .stagger > *:nth-child(6) { animation-delay: 225ms; }
-  .stagger > *:nth-child(7) { animation-delay: 270ms; }
-  .stagger > *:nth-child(8) { animation-delay: 315ms; }
-  .stagger > *:nth-child(9) { animation-delay: 360ms; }
-  .stagger > *:nth-child(10) { animation-delay: 405ms; }
-  .stagger > *:nth-child(n + 11) { animation-delay: 450ms; }
+  .stagger > *:nth-child(2) { animation-delay: 20ms; }
+  .stagger > *:nth-child(3) { animation-delay: 40ms; }
+  .stagger > *:nth-child(4) { animation-delay: 60ms; }
+  .stagger > *:nth-child(5) { animation-delay: 80ms; }
+  .stagger > *:nth-child(n + 6) { animation-delay: 100ms; }
 }
 
 /* 长列表：屏幕外的行跳过布局与绘制，滚动时再补渲染 */

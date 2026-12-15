@@ -308,7 +308,7 @@ describe('SettingsView', () => {
     // schema 中同名的 downloads.backfill_thumb_on_download 不应在通用卡片重复渲染
     expect(document.getElementById('setting-downloads.backfill_thumb_on_download')).toBeNull();
 
-    const backfillSwitch = screen.getByRole('switch', { name: '下载时自动补全缺失缩略图' });
+    const backfillSwitch = screen.getByRole('switch', { name: t.settings.backfillThumbOnDownloadLabel });
     expect(backfillSwitch.getAttribute('aria-checked')).toBe('true');
 
     // 验证响应式保护类：左侧文字 min-w-0，右侧开关 shrink-0

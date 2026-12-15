@@ -1,6 +1,5 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { Check, Loader2, Save } from 'lucide-react';
-import { motion } from 'motion/react';
 import { getAutostart, setAutostart } from '../api';
 import { platformCaps, requestAndroidNotificationPermission } from '../platform';
 import type { AppSettingDef, AppSettings, Locale, SettingValue } from '../types';
@@ -17,7 +16,7 @@ import {
 } from '../utils/settingsFields';
 import type { ShortcutMap } from '../utils/shortcuts';
 import { ShortcutsCard } from './settings/ShortcutsCard';
-import { Button, IOS_SOFT_SPRING, Input, Switch } from './ui';
+import { Button, Input, Switch } from './ui';
 
 function useSettingsForm(p: {
   settings: AppSettings;
@@ -132,26 +131,31 @@ function SettingField(p: {
   const { t, locale, def, value, error, dirty, onChange } = p;
   const id = `setting-${def.key}`;
   const label = labelOf(t, def.key);
-  const marked = Boolean(error) || dirty;
-  const hint =
+  const hasError = Boolean(error);
+  const semanticHint = hintOf(t, def.key);
+  const rangeHint =
     def.kind === 'int' && def.min !== undefined && def.max !== undefined
-      ? `${formatNumber(def.min, locale)} – ${formatNumber(def.max, locale)}`
-      : def.options && def.options.length > 0
-        ? def.options.join(' / ')
-        : hintOf(t, def.key);
-  const labelClass = marked ? 'text-red-600 dark:text-red-400' : 'text-zinc-700 dark:text-zinc-300';
-  const controlClass = marked ? 'border-red-500/80 focus-visible:ring-red-500/30 dark:border-red-500/70' : '';
+      ? `${formatNumber(def.min, locale)}–${formatNumber(def.max, locale)}`
+      : '';
+  const hint = semanticHint && rangeHint ? `${semanticHint} · ${rangeHint}` : semanticHint || rangeHint;
+  const labelClass = hasError
+    ? 'text-red-600 dark:text-red-400'
+    : dirty
+      ? 'text-[#007AFF] dark:text-[#0A84FF]'
+      : 'text-zinc-700 dark:text-zinc-300';
+  const controlClass = hasError
+    ? 'border-red-500/80 focus-visible:ring-red-500/30 dark:border-red-500/70'
+    : dirty
+      ? 'border-[#007AFF]/70 focus-visible:ring-[#007AFF]/30 dark:border-[#0A84FF]/70'
+      : '';
   return (
     <div className="min-w-0 space-y-1.5">
       <label htmlFor={id} className={`block text-xs font-medium ${labelClass}`}>
         {label}
       </label>
       {def.kind === 'bool' ? (
-        <div className="flex items-center gap-2 h-9">
+        <div className="flex items-center h-9">
           <Switch id={id} checked={value === 'true'} onCheckedChange={(on) => onChange(on ? 'true' : 'false')} ariaLabel={label} />
-          <span className={`text-xs ${marked ? 'text-red-600 dark:text-red-400' : 'text-zinc-500 dark:text-zinc-400'}`}>
-            {value === 'true' ? t.settings.boolOn : t.settings.boolOff}
-          </span>
         </div>
       ) : def.options && def.options.length > 0 ? (
         <select
@@ -174,20 +178,50 @@ function SettingField(p: {
           min={def.min}
           max={def.max}
           step={1}
+          placeholder={def.key === 'telegram.proxy' ? '127.0.0.1:1080' : undefined}
           value={value}
           onChange={(e) => onChange(e.target.value)}
-          aria-invalid={Boolean(error)}
+          aria-invalid={hasError}
           className={`font-mono tabular-nums text-start ${controlClass}`}
         />
       )}
-      <p className={`text-[11px] break-words ${error ? 'text-red-600 dark:text-red-400' : 'text-zinc-500 dark:text-zinc-400'}`}>
-        {error || hint}
-      </p>
+      {(error || hint) && (
+        <p className={`text-[11px] break-words ${hasError ? 'text-red-600 dark:text-red-400' : 'text-zinc-500 dark:text-zinc-400'}`}>
+          {error || hint}
+        </p>
+      )}
     </div>
   );
 }
 
-function AutostartCard({ t, onNotifyError }: { t: Translations; onNotifyError: (msg: string) => void }) {
+function ToggleRow(p: {
+  id?: string;
+  label: string;
+  hint?: string;
+  checked: boolean;
+  disabled?: boolean;
+  onCheckedChange: (on: boolean) => void;
+}) {
+  return (
+    <div className="flex items-center justify-between gap-4 py-3 first:pt-0 last:pb-0">
+      <div className="min-w-0 space-y-0.5">
+        <p className="text-xs font-medium text-zinc-800 dark:text-zinc-200">{p.label}</p>
+        {p.hint && <p className="text-[11px] break-words text-zinc-500 dark:text-zinc-400">{p.hint}</p>}
+      </div>
+      <div className="flex items-center shrink-0">
+        <Switch
+          id={p.id}
+          checked={p.checked}
+          disabled={p.disabled}
+          onCheckedChange={p.onCheckedChange}
+          ariaLabel={p.label}
+        />
+      </div>
+    </div>
+  );
+}
+
+function AutostartRow({ t, onNotifyError }: { t: Translations; onNotifyError: (msg: string) => void }) {
   const [enabled, setEnabled] = useState<boolean | null>(null);
   const [busy, setBusy] = useState(false);
   useEffect(() => {
@@ -211,19 +245,13 @@ function AutostartCard({ t, onNotifyError }: { t: Translations; onNotifyError: (
       .finally(() => setBusy(false));
   };
   return (
-    <section className="surface-card rounded-2xl p-6 space-y-4">
-      <h2 className="text-sm font-semibold text-zinc-950 dark:text-white">{t.settings.autostartTitle}</h2>
-      <div className="flex items-center justify-between gap-4">
-        <div className="min-w-0 space-y-1">
-          <p className="text-xs font-medium text-zinc-700 dark:text-zinc-300">{t.settings.autostartLabel}</p>
-          <p className="text-[11px] break-words text-zinc-500 dark:text-zinc-400">{t.settings.autostartHint}</p>
-        </div>
-        <div className="flex items-center gap-2 shrink-0">
-          <Switch checked={enabled === true} disabled={busy} onCheckedChange={toggle} ariaLabel={t.settings.autostartLabel} />
-          <span className="text-xs text-zinc-500 dark:text-zinc-400">{enabled === true ? t.settings.boolOn : t.settings.boolOff}</span>
-        </div>
-      </div>
-    </section>
+    <ToggleRow
+      label={t.settings.autostartLabel}
+      hint={t.settings.autostartHint}
+      checked={enabled === true}
+      disabled={busy || enabled === null}
+      onCheckedChange={toggle}
+    />
   );
 }
 
@@ -232,21 +260,49 @@ type NotifyKey = 'notify_transfer_complete' | 'notify_android_progress';
 const resolveBoolSetting = (explicit: boolean | undefined, raw: string | undefined): boolean =>
   typeof explicit === 'boolean' ? explicit : raw === 'true';
 
-function NotificationsCard(p: {
+const resolveBoolDefaultTrue = (explicit: boolean | undefined, raw: string | undefined): boolean => {
+  if (typeof explicit === 'boolean') return explicit;
+  if (raw === undefined || raw === '') return true;
+  return raw === 'true';
+};
+
+function GeneralSettingsCard(p: {
   t: Translations;
   settings: AppSettings;
+  canAutostart: boolean;
+  canLightweightMode: boolean;
   showAndroidProgress: boolean;
   onSaveSettings: (values: Record<string, SettingValue>) => Promise<void>;
   onNotifyError: (msg: string) => void;
 }) {
-  const { t, settings, showAndroidProgress, onSaveSettings, onNotifyError } = p;
+  const { t, settings, canAutostart, canLightweightMode, showAndroidProgress, onSaveSettings, onNotifyError } = p;
+  const rawLightweight = settings.values.lightweight_mode ?? settings.values['tray.lightweight_mode'];
+  const rawBackfill =
+    settings.values.backfill_thumb_on_download ??
+    settings.values['downloads.backfill_thumb_on_download'] ??
+    settings.values['thumb.backfill_thumb_on_download'];
+
+  const [lightweightMode, setLightweightMode] = useState(() =>
+    resolveBoolSetting(settings.lightweight_mode, rawLightweight)
+  );
+  const [lightweightBusy, setLightweightBusy] = useState(false);
+
   const [transferComplete, setTransferComplete] = useState(() =>
     resolveBoolSetting(settings.notify_transfer_complete, settings.values.notify_transfer_complete)
   );
   const [androidProgress, setAndroidProgress] = useState(() =>
     resolveBoolSetting(settings.notify_android_progress, settings.values.notify_android_progress)
   );
-  const [busyKeys, setBusyKeys] = useState<Partial<Record<NotifyKey, boolean>>>({});
+  const [notifyBusyKeys, setNotifyBusyKeys] = useState<Partial<Record<NotifyKey, boolean>>>({});
+
+  const [backfillOnDownload, setBackfillOnDownload] = useState(() =>
+    resolveBoolDefaultTrue(settings.backfill_thumb_on_download, rawBackfill)
+  );
+  const [backfillBusy, setBackfillBusy] = useState(false);
+
+  useEffect(() => {
+    setLightweightMode(resolveBoolSetting(settings.lightweight_mode, rawLightweight));
+  }, [settings.lightweight_mode, rawLightweight]);
 
   useEffect(() => {
     setTransferComplete(resolveBoolSetting(settings.notify_transfer_complete, settings.values.notify_transfer_complete));
@@ -258,182 +314,92 @@ function NotificationsCard(p: {
     settings.values.notify_android_progress,
   ]);
 
-  const toggle = (key: NotifyKey, on: boolean) => {
+  useEffect(() => {
+    setBackfillOnDownload(resolveBoolDefaultTrue(settings.backfill_thumb_on_download, rawBackfill));
+  }, [settings.backfill_thumb_on_download, rawBackfill]);
+
+  const toggleLightweight = (on: boolean) => {
+    const prev = lightweightMode;
+    setLightweightMode(on);
+    setLightweightBusy(true);
+    onSaveSettings({ lightweight_mode: on })
+      .catch((err) => {
+        setLightweightMode(prev);
+        onNotifyError(errText(err));
+      })
+      .finally(() => setLightweightBusy(false));
+  };
+
+  const toggleNotify = (key: NotifyKey, on: boolean) => {
     if (showAndroidProgress && on) {
       requestAndroidNotificationPermission();
     }
     const prev = key === 'notify_transfer_complete' ? transferComplete : androidProgress;
     if (key === 'notify_transfer_complete') setTransferComplete(on);
     else setAndroidProgress(on);
-    setBusyKeys((cur) => ({ ...cur, [key]: true }));
+    setNotifyBusyKeys((cur) => ({ ...cur, [key]: true }));
     onSaveSettings({ [key]: on })
       .catch((err) => {
         if (key === 'notify_transfer_complete') setTransferComplete(prev);
         else setAndroidProgress(prev);
         onNotifyError(errText(err));
       })
-      .finally(() => setBusyKeys((cur) => ({ ...cur, [key]: false })));
+      .finally(() => setNotifyBusyKeys((cur) => ({ ...cur, [key]: false })));
   };
 
-  return (
-    <section className="surface-card rounded-2xl p-6 space-y-4">
-      <h2 className="text-sm font-semibold text-zinc-950 dark:text-white">{t.settings.notificationsTitle}</h2>
-      <div className="space-y-4">
-        <div className="flex items-center justify-between gap-4">
-          <div className="min-w-0 space-y-1">
-            <p className="text-xs font-medium text-zinc-700 dark:text-zinc-300">{t.settings.notifyTransferCompleteLabel}</p>
-            <p className="text-[11px] break-words text-zinc-500 dark:text-zinc-400">{t.settings.notifyTransferCompleteHint}</p>
-          </div>
-          <div className="flex items-center gap-2 shrink-0">
-            <Switch
-              id="setting-notify_transfer_complete"
-              checked={transferComplete}
-              disabled={Boolean(busyKeys.notify_transfer_complete)}
-              onCheckedChange={(on) => toggle('notify_transfer_complete', on)}
-              ariaLabel={t.settings.notifyTransferCompleteLabel}
-            />
-            <span className="text-xs text-zinc-500 dark:text-zinc-400">
-              {transferComplete ? t.settings.boolOn : t.settings.boolOff}
-            </span>
-          </div>
-        </div>
-        {showAndroidProgress && (
-          <div className="flex items-center justify-between gap-4">
-            <div className="min-w-0 space-y-1">
-              <p className="text-xs font-medium text-zinc-700 dark:text-zinc-300">{t.settings.notifyAndroidProgressLabel}</p>
-              <p className="text-[11px] break-words text-zinc-500 dark:text-zinc-400">{t.settings.notifyAndroidProgressHint}</p>
-            </div>
-            <div className="flex items-center gap-2 shrink-0">
-              <Switch
-                id="setting-notify_android_progress"
-                checked={androidProgress}
-                disabled={Boolean(busyKeys.notify_android_progress)}
-                onCheckedChange={(on) => toggle('notify_android_progress', on)}
-                ariaLabel={t.settings.notifyAndroidProgressLabel}
-              />
-              <span className="text-xs text-zinc-500 dark:text-zinc-400">
-                {androidProgress ? t.settings.boolOn : t.settings.boolOff}
-              </span>
-            </div>
-          </div>
-        )}
-      </div>
-    </section>
-  );
-}
-
-const resolveBoolDefaultTrue = (explicit: boolean | undefined, raw: string | undefined): boolean => {
-  if (typeof explicit === 'boolean') return explicit;
-  if (raw === undefined || raw === '') return true;
-  return raw === 'true';
-};
-
-function ThumbnailsCard(p: {
-  t: Translations;
-  settings: AppSettings;
-  onSaveSettings: (values: Record<string, SettingValue>) => Promise<void>;
-  onNotifyError: (msg: string) => void;
-}) {
-  const { t, settings, onSaveSettings, onNotifyError } = p;
-  const rawBackfill =
-    settings.values.backfill_thumb_on_download ??
-    settings.values['downloads.backfill_thumb_on_download'] ??
-    settings.values['thumb.backfill_thumb_on_download'];
-  const [backfillOnDownload, setBackfillOnDownload] = useState(() =>
-    resolveBoolDefaultTrue(settings.backfill_thumb_on_download, rawBackfill)
-  );
-  const [busy, setBusy] = useState(false);
-
-  useEffect(() => {
-    setBackfillOnDownload(resolveBoolDefaultTrue(settings.backfill_thumb_on_download, rawBackfill));
-  }, [settings.backfill_thumb_on_download, rawBackfill]);
-
-  const toggle = (on: boolean) => {
+  const toggleBackfill = (on: boolean) => {
     const prev = backfillOnDownload;
     setBackfillOnDownload(on);
-    setBusy(true);
+    setBackfillBusy(true);
     onSaveSettings({ backfill_thumb_on_download: on })
       .catch((err) => {
         setBackfillOnDownload(prev);
         onNotifyError(errText(err));
       })
-      .finally(() => setBusy(false));
+      .finally(() => setBackfillBusy(false));
   };
 
   return (
     <section className="surface-card rounded-2xl p-6 space-y-4">
-      <h2 className="text-sm font-semibold text-zinc-950 dark:text-white">{t.settings.thumbnailsTitle}</h2>
-      <div className="flex items-center justify-between gap-4">
-        <div className="min-w-0 space-y-1">
-          <p className="text-xs font-medium text-zinc-700 dark:text-zinc-300">{t.settings.backfillThumbOnDownloadLabel}</p>
-          <p className="text-[11px] break-words text-zinc-500 dark:text-zinc-400">{t.settings.backfillThumbOnDownloadHint}</p>
-        </div>
-        <div className="flex items-center gap-2 shrink-0">
-          <Switch
-            id="setting-backfill_thumb_on_download"
-            checked={backfillOnDownload}
-            disabled={busy}
-            onCheckedChange={toggle}
-            ariaLabel={t.settings.backfillThumbOnDownloadLabel}
-          />
-          <span className="text-xs text-zinc-500 dark:text-zinc-400">
-            {backfillOnDownload ? t.settings.boolOn : t.settings.boolOff}
-          </span>
-        </div>
-      </div>
-    </section>
-  );
-}
-
-function LightweightModeCard(p: {
-  t: Translations;
-  settings: AppSettings;
-  onSaveSettings: (values: Record<string, SettingValue>) => Promise<void>;
-  onNotifyError: (msg: string) => void;
-}) {
-  const { t, settings, onSaveSettings, onNotifyError } = p;
-  const rawLightweight = settings.values.lightweight_mode ?? settings.values['tray.lightweight_mode'];
-  const [lightweightMode, setLightweightMode] = useState(() =>
-    resolveBoolSetting(settings.lightweight_mode, rawLightweight)
-  );
-  const [busy, setBusy] = useState(false);
-
-  useEffect(() => {
-    setLightweightMode(resolveBoolSetting(settings.lightweight_mode, rawLightweight));
-  }, [settings.lightweight_mode, rawLightweight]);
-
-  const toggle = (on: boolean) => {
-    const prev = lightweightMode;
-    setLightweightMode(on);
-    setBusy(true);
-    onSaveSettings({ lightweight_mode: on })
-      .catch((err) => {
-        setLightweightMode(prev);
-        onNotifyError(errText(err));
-      })
-      .finally(() => setBusy(false));
-  };
-
-  return (
-    <section className="surface-card rounded-2xl p-6 space-y-4">
-      <h2 className="text-sm font-semibold text-zinc-950 dark:text-white">{t.settings.lightweightModeTitle}</h2>
-      <div className="flex items-center justify-between gap-4">
-        <div className="min-w-0 space-y-1">
-          <p className="text-xs font-medium text-zinc-700 dark:text-zinc-300">{t.settings.lightweightModeLabel}</p>
-          <p className="text-[11px] break-words text-zinc-500 dark:text-zinc-400">{t.settings.lightweightModeHint}</p>
-        </div>
-        <div className="flex items-center gap-2 shrink-0">
-          <Switch
+      <h2 className="text-sm font-semibold text-zinc-950 dark:text-white">{t.settings.generalTitle}</h2>
+      <div className="divide-y divide-zinc-200/70 dark:divide-zinc-800/70">
+        {canAutostart && <AutostartRow t={t} onNotifyError={onNotifyError} />}
+        {canLightweightMode && (
+          <ToggleRow
             id="setting-lightweight_mode"
+            label={t.settings.lightweightModeLabel}
+            hint={t.settings.lightweightModeHint}
             checked={lightweightMode}
-            disabled={busy}
-            onCheckedChange={toggle}
-            ariaLabel={t.settings.lightweightModeLabel}
+            disabled={lightweightBusy}
+            onCheckedChange={toggleLightweight}
           />
-          <span className="text-xs text-zinc-500 dark:text-zinc-400">
-            {lightweightMode ? t.settings.boolOn : t.settings.boolOff}
-          </span>
-        </div>
+        )}
+        <ToggleRow
+          id="setting-notify_transfer_complete"
+          label={t.settings.notifyTransferCompleteLabel}
+          hint={t.settings.notifyTransferCompleteHint}
+          checked={transferComplete}
+          disabled={Boolean(notifyBusyKeys.notify_transfer_complete)}
+          onCheckedChange={(on) => toggleNotify('notify_transfer_complete', on)}
+        />
+        {showAndroidProgress && (
+          <ToggleRow
+            id="setting-notify_android_progress"
+            label={t.settings.notifyAndroidProgressLabel}
+            hint={t.settings.notifyAndroidProgressHint}
+            checked={androidProgress}
+            disabled={Boolean(notifyBusyKeys.notify_android_progress)}
+            onCheckedChange={(on) => toggleNotify('notify_android_progress', on)}
+          />
+        )}
+        <ToggleRow
+          id="setting-backfill_thumb_on_download"
+          label={t.settings.backfillThumbOnDownloadLabel}
+          hint={t.settings.backfillThumbOnDownloadHint}
+          checked={backfillOnDownload}
+          disabled={backfillBusy}
+          onCheckedChange={toggleBackfill}
+        />
       </div>
     </section>
   );
@@ -483,31 +449,15 @@ export const SettingsView: React.FC<SettingsViewProps> = (p) => {
     });
 
   return (
-    <motion.div layout transition={IOS_SOFT_SPRING} className="stagger space-y-6">
+    <div className="stagger space-y-6">
       <h1 className="text-xl sm:text-2xl font-semibold tracking-tight text-zinc-950 dark:text-white">{t.settings.title}</h1>
 
-      {canAutostart && <AutostartCard t={t} onNotifyError={onNotifyError} />}
-
-      {canLightweightMode && (
-        <LightweightModeCard
-          t={t}
-          settings={settings}
-          onSaveSettings={onSaveSettings}
-          onNotifyError={onNotifyError}
-        />
-      )}
-
-      <NotificationsCard
+      <GeneralSettingsCard
         t={t}
         settings={settings}
+        canAutostart={canAutostart}
+        canLightweightMode={canLightweightMode}
         showAndroidProgress={canNotifyAndroidProgress}
-        onSaveSettings={onSaveSettings}
-        onNotifyError={onNotifyError}
-      />
-
-      <ThumbnailsCard
-        t={t}
-        settings={settings}
         onSaveSettings={onSaveSettings}
         onNotifyError={onNotifyError}
       />
@@ -558,6 +508,6 @@ export const SettingsView: React.FC<SettingsViewProps> = (p) => {
       {canUseShortcuts && (
         <ShortcutsCard t={t} locale={locale} shortcuts={shortcuts} onChangeShortcuts={onChangeShortcuts} />
       )}
-    </motion.div>
+    </div>
   );
 };

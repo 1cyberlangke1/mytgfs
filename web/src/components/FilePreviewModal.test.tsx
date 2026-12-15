@@ -103,7 +103,7 @@ describe('inlinePreviewBlocked', () => {
     expect(document.querySelector('img')).toBeNull();
   });
 
-  it('侧栏缩略图 404 不影响主区图片，主区缩略图 404 会回落原图', () => {
+  it('图片预览不重复渲染侧栏缩略图，主区缩略图 404 会回落原图；视频侧栏缩略图 404 会隐藏', () => {
     const imgFile = dummyFile({
       id: 'img-1',
       name: 'pic.png',
@@ -113,7 +113,7 @@ describe('inlinePreviewBlocked', () => {
       previewUrl: '/api/file?vol=demo&path=%2Fpic.png&inline=1',
     });
 
-    render(
+    const { unmount } = render(
       <FilePreviewModal
         file={imgFile}
         allFiles={[imgFile]}
@@ -124,15 +124,35 @@ describe('inlinePreviewBlocked', () => {
       />
     );
 
-    const sideThumb = screen.getByAltText('pic.png thumbnail');
-    fireEvent.error(sideThumb);
     expect(screen.queryByAltText('pic.png thumbnail')).toBeNull();
 
-    // 主区图片仍存在，先请求缩略图，404 后回落到 previewUrl 原图
+    // 主区图片先请求缩略图，404 后回落到 previewUrl 原图
     const mainImg = screen.getByAltText('pic.png') as HTMLImageElement;
     expect(mainImg.getAttribute('src')).toContain('/api/thumb');
     fireEvent.error(mainImg);
     expect((screen.getByAltText('pic.png') as HTMLImageElement).getAttribute('src')).toBe(imgFile.previewUrl);
+    unmount();
+
+    const vidFile = dummyFile({
+      id: 'vid-1',
+      name: 'clip.mp4',
+      category: 'video',
+      size: 4096,
+      thumbnailUrl: '/api/thumb?vol=demo&path=%2Fclip.mp4&side=1',
+    });
+    render(
+      <FilePreviewModal
+        file={vidFile}
+        allFiles={[vidFile]}
+        t={DICTIONARY.zh!}
+        locale="zh"
+        onClose={vi.fn()}
+        onDownload={vi.fn()}
+      />
+    );
+    const sideThumb = screen.getByAltText('clip.mp4 thumbnail');
+    fireEvent.error(sideThumb);
+    expect(screen.queryByAltText('clip.mp4 thumbnail')).toBeNull();
   });
 
   it('关闭或切换文件时释放 video/audio 媒体流与解码器', () => {

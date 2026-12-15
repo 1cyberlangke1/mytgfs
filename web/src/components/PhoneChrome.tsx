@@ -30,7 +30,7 @@ interface PhoneTopBarProps {
 // 输入：当前语言、主题、总占用与 TG 连接状态
 // 输出：<header>（md 以上隐藏）
 // 预期：只负责展示与回调，不持有状态
-export const PhoneTopBar: React.FC<PhoneTopBarProps> = ({
+export const PhoneTopBar: React.FC<PhoneTopBarProps> = React.memo(function PhoneTopBar({
   t,
   locale,
   setLocale,
@@ -42,10 +42,10 @@ export const PhoneTopBar: React.FC<PhoneTopBarProps> = ({
   themeIconClass,
   ThemeIcon,
   setTheme,
-}) => {
+}) {
   const { Icon, tone, spinning } = connectionVisual(connectionStatus);
   return (
-  <header className="md:hidden sticky top-0 z-30 border-b border-zinc-200/80 dark:border-zinc-800/80 bg-white/85 dark:bg-[#0C0E14]/85 backdrop-blur-xl px-3.5 pb-2 pt-[max(0.5rem,env(safe-area-inset-top))]">
+  <header className="md:hidden sticky top-0 z-30 border-b border-zinc-200/80 dark:border-zinc-800/80 bg-white/92 dark:bg-[#0C0E14]/92 backdrop-blur-md px-3.5 pb-2 pt-[max(0.5rem,env(safe-area-inset-top))]">
     <div className="flex items-center justify-between gap-2">
       <motion.a
         href="#overview"
@@ -126,7 +126,7 @@ export const PhoneTopBar: React.FC<PhoneTopBarProps> = ({
     </div>
   </header>
   );
-};
+});
 
 interface PhoneTabBarProps {
   t: Translations;
@@ -143,7 +143,7 @@ interface PhoneTabBarProps {
 // 输入：页签列表、当前页签与两个徽标数字
 // 输出：固定底部的 <nav>（md 以上隐藏）
 // 预期：点击走视图过渡，徽标为 0 时不渲染
-export const PhoneTabBar: React.FC<PhoneTabBarProps> = ({
+export const PhoneTabBar: React.FC<PhoneTabBarProps> = React.memo(function PhoneTabBar({
   t,
   locale,
   navItems,
@@ -151,11 +151,12 @@ export const PhoneTabBar: React.FC<PhoneTabBarProps> = ({
   setActiveTab,
   totalFiles,
   downloadsCount,
-}) => (
+}) {
+  return (
   <LayoutGroup id="phone-bottom-dock">
     <nav
       aria-label={t.a11y.primaryNav}
-      className="md:hidden fixed bottom-0 inset-x-0 z-40 border-t border-zinc-200/80 dark:border-zinc-800/80 bg-white/88 dark:bg-[#0C0E14]/92 backdrop-blur-2xl px-2 py-1.5 pb-[max(0.375rem,env(safe-area-inset-bottom))]"
+      className="md:hidden fixed bottom-0 inset-x-0 z-40 border-t border-zinc-200/80 dark:border-zinc-800/80 bg-white/92 dark:bg-[#0C0E14]/92 backdrop-blur-md px-2 py-1.5 pb-[max(0.375rem,env(safe-area-inset-bottom))]"
     >
       <div className="flex gap-1 max-w-md mx-auto">
         {navItems.map((item) => {
@@ -202,4 +203,5 @@ export const PhoneTabBar: React.FC<PhoneTabBarProps> = ({
       </div>
     </nav>
   </LayoutGroup>
-);
+  );
+});

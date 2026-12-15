@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"mytgfs/internal/brand"
 	"mytgfs/internal/config"
 	"mytgfs/internal/push"
 )
@@ -172,5 +173,23 @@ func TestStateCode(t *testing.T) {
 		if got := stateCode(in); got != want {
 			t.Errorf("stateCode(%q) = %q，期望 %q", in, got, want)
 		}
+	}
+}
+
+// TestSelectICOFrame 能从内嵌 brand.ICO 挑出合法图标帧，损坏或越界数据返回 false。
+func TestSelectICOFrame(t *testing.T) {
+	frame, ok := selectICOFrame(brand.ICO, 16)
+	if !ok || len(frame) == 0 {
+		t.Fatal("应能从 brand.ICO 选出 16px 图标帧")
+	}
+	frame32, ok := selectICOFrame(brand.ICO, 32)
+	if !ok || len(frame32) == 0 {
+		t.Fatal("应能从 brand.ICO 选出 32px 图标帧")
+	}
+	if _, ok := selectICOFrame(nil, 16); ok {
+		t.Fatal("空数据不应返回成功")
+	}
+	if _, ok := selectICOFrame([]byte("not-an-ico"), 16); ok {
+		t.Fatal("非法 ICO 头不应返回成功")
 	}
 }

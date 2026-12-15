@@ -3,12 +3,41 @@ import { FileCategory } from '../types';
 
 // 已知加载失败的缩略图地址集合：列表滚动时避免对同一 404 地址反复发请求。
 const failedThumbUrls = new Set<string>();
-// maxFailedThumbs 限制失败集合大小：长会话浏览大量坏图时不无限增长。
-const maxFailedThumbs = 500;
+// 已知成功加载过的缩略图地址集合：虚拟列表回滚复用时跳过占位与并发排队，首帧直出
+const loadedThumbUrls = new Set<string>();
+// maxThumbCache 限制缓存集合大小：长会话浏览大量文件时不无限增长。
+const maxThumbCache = 500;
 
 const MAX_THUMB_CONCURRENCY = 5;
 let activeThumbLoads = 0;
 const thumbWaitQueue: Array<() => void> = [];
+
+// 共享单个 IntersectionObserver：整页缩略图复用同一观察器，避免每行新建一个观察器实例
+const thumbVisibleCallbacks = new WeakMap<Element, () => void>();
+let sharedThumbObserver: IntersectionObserver | null = null;
+
+function observeThumbVisible(el: Element, onVisible: () => void): () => void {
+  if (!sharedThumbObserver) {
+    sharedThumbObserver = new IntersectionObserver(
+      (entries) => {
+        for (const entry of entries) {
+          if (!entry.isIntersecting) continue;
+          const cb = thumbVisibleCallbacks.get(entry.target);
+          thumbVisibleCallbacks.delete(entry.target);
+          sharedThumbObserver?.unobserve(entry.target);
+          cb?.();
+        }
+      },
+      { rootMargin: '200px' }
+    );
+  }
+  thumbVisibleCallbacks.set(el, onVisible);
+  sharedThumbObserver.observe(el);
+  return () => {
+    thumbVisibleCallbacks.delete(el);
+    sharedThumbObserver?.unobserve(el);
+  };
+}
 
 function acquireThumbSlot(grant: () => void): () => void {
   let released = false;
@@ -47,11 +76,20 @@ function acquireThumbSlot(grant: () => void): () => void {
 
 function recordFailedThumb(url: string): void {
   if (failedThumbUrls.has(url)) return;
-  if (failedThumbUrls.size >= maxFailedThumbs) {
+  if (failedThumbUrls.size >= maxThumbCache) {
     const oldest = failedThumbUrls.values().next().value;
     if (oldest !== undefined) failedThumbUrls.delete(oldest);
   }
   failedThumbUrls.add(url);
+}
+
+function recordLoadedThumb(url: string): void {
+  if (loadedThumbUrls.has(url)) return;
+  if (loadedThumbUrls.size >= maxThumbCache) {
+    const oldest = loadedThumbUrls.values().next().value;
+    if (oldest !== undefined) loadedThumbUrls.delete(oldest);
+  }
+  loadedThumbUrls.add(url);
 }
 
 /**
@@ -59,108 +97,99 @@ function recordFailedThumb(url: string): void {
  *
  * 输入：name 文件名（alt 文本）；category 文件类型；thumbnailUrl 缩略图地址（可为空）；size 图标规格
  * 输出：<img>（正常）或 <RichFileTypeEmblem>（无地址/加载失败）
- * 预期：视口懒触发 + 有界并发池限制 /api/thumb 风暴；失败地址按 FIFO 淘汰
+ * 预期：已加载过的地址首帧直出；未加载过的走共享视口观察器 + 有界并发池，避免 /api/thumb 风暴与滚动帧二次重渲染
  */
 export const FileThumb: React.FC<{
   name: string;
   category: FileCategory;
   thumbnailUrl?: string;
   size?: 'sm' | 'lg';
-}> = ({ name, category, thumbnailUrl, size = 'sm' }) => {
+}> = React.memo(function FileThumb({ name, category, thumbnailUrl, size = 'sm' }) {
   const hostRef = useRef<HTMLSpanElement | null>(null);
-  const [inView, setInView] = useState(() => typeof IntersectionObserver === 'undefined');
-  const [canLoad, setCanLoad] = useState(false);
-  const [loaded, setLoaded] = useState(false);
+  const alreadyLoaded = Boolean(thumbnailUrl && loadedThumbUrls.has(thumbnailUrl));
+  const [inView, setInView] = useState(() => alreadyLoaded || typeof IntersectionObserver === 'undefined');
+  const [canLoad, setCanLoad] = useState(() => alreadyLoaded);
   const [failed, setFailed] = useState(!thumbnailUrl || failedThumbUrls.has(thumbnailUrl));
   const releaseSlotRef = useRef<(() => void) | null>(null);
 
   useEffect(() => {
+    const cached = Boolean(thumbnailUrl && loadedThumbUrls.has(thumbnailUrl));
     setFailed(!thumbnailUrl || failedThumbUrls.has(thumbnailUrl));
-    setLoaded(false);
-    setCanLoad(false);
+    setCanLoad(cached);
+    if (cached) setInView(true);
   }, [thumbnailUrl]);
 
   useEffect(() => {
-    if (!thumbnailUrl || failed) return;
+    if (!thumbnailUrl || failed || inView) return;
     if (typeof IntersectionObserver === 'undefined') {
       setInView(true);
       return;
     }
     const el = hostRef.current;
     if (!el) return;
-    const observer = new IntersectionObserver(
-      (entries) => {
-        if (entries[0]?.isIntersecting) {
-          setInView(true);
-          observer.disconnect();
-        }
-      },
-      { rootMargin: '200px' }
-    );
-    observer.observe(el);
-    return () => observer.disconnect();
-  }, [thumbnailUrl, failed]);
+    return observeThumbVisible(el, () => setInView(true));
+  }, [thumbnailUrl, failed, inView]);
 
   useEffect(() => {
-    if (!thumbnailUrl || failed || !inView) return;
+    if (!thumbnailUrl || failed || !inView || canLoad) return;
     const release = acquireThumbSlot(() => setCanLoad(true));
     releaseSlotRef.current = release;
     return () => {
       release();
       if (releaseSlotRef.current === release) releaseSlotRef.current = null;
     };
-  }, [thumbnailUrl, failed, inView]);
+  }, [thumbnailUrl, failed, inView, canLoad]);
 
   if (failed || !thumbnailUrl) {
     return <RichFileTypeEmblem category={category} size={size} />;
   }
 
-  const imgClass =
-    size === 'lg'
-      ? 'w-full h-full object-cover'
-      : 'w-11 h-9 rounded-lg object-cover border border-zinc-200 dark:border-zinc-800 shrink-0';
-  const holderClass =
-    size === 'lg'
-      ? 'w-full h-full inline-flex items-center justify-center'
-      : 'w-11 h-9 inline-flex items-center justify-center shrink-0';
-
   if (!canLoad) {
     return (
-      <span ref={hostRef} className={holderClass}>
-        <RichFileTypeEmblem category={category} size={size} />
-      </span>
+      <span
+        ref={hostRef}
+        aria-hidden="true"
+        className={
+          size === 'lg'
+            ? 'w-full h-full block bg-zinc-200/50 dark:bg-zinc-800/50'
+            : 'w-11 h-9 rounded-lg block bg-zinc-200/60 dark:bg-zinc-800/60 border border-zinc-200/80 dark:border-zinc-800 shrink-0'
+        }
+      />
     );
   }
 
+  const cls =
+    size === 'lg'
+      ? 'w-full h-full object-cover'
+      : 'w-11 h-9 rounded-lg object-cover border border-zinc-200 dark:border-zinc-800 shrink-0';
+
   return (
-    <span ref={hostRef} className={loaded ? holderClass : holderClass}>
-      <img
-        src={thumbnailUrl}
-        alt={name}
-        referrerPolicy="no-referrer"
-        loading="lazy"
-        decoding="async"
-        onLoad={() => {
-          setLoaded(true);
-          releaseSlotRef.current?.();
-          releaseSlotRef.current = null;
-        }}
-        onError={() => {
-          releaseSlotRef.current?.();
-          releaseSlotRef.current = null;
-          recordFailedThumb(thumbnailUrl);
-          setFailed(true);
-        }}
-        className={imgClass}
-      />
-    </span>
+    <img
+      src={thumbnailUrl}
+      alt={name}
+      referrerPolicy="no-referrer"
+      loading="lazy"
+      decoding="async"
+      onLoad={() => {
+        recordLoadedThumb(thumbnailUrl);
+        releaseSlotRef.current?.();
+        releaseSlotRef.current = null;
+      }}
+      onError={() => {
+        releaseSlotRef.current?.();
+        releaseSlotRef.current = null;
+        recordFailedThumb(thumbnailUrl);
+        setFailed(true);
+      }}
+      className={cls}
+    />
   );
-};
+});
 
 /**
  * Custom precision geometric brand emblem for mytgfs
  */
-export const BrandEmblemSvg: React.FC<{ className?: string }> = ({ className = 'w-8 h-8' }) => {
+export const BrandEmblemSvg: React.FC<{ className?: string }> = React.memo(function BrandEmblemSvg({ className = 'w-8 h-8' }) {
   const uid = useId().replace(/:/g, '');
   const gradId = `brand-grad-${uid}`;
   const innerId = `brand-inner-${uid}`;
@@ -203,7 +232,7 @@ export const BrandEmblemSvg: React.FC<{ className?: string }> = ({ className = '
       />
     </svg>
   );
-};
+});
 
 const EMBLEM_DEFS_ID = 'mytgfs-emblem-defs';
 const EMBLEM_GRADIENTS_MARKUP = `<defs>

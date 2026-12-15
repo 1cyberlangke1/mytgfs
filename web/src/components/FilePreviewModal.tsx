@@ -254,9 +254,9 @@ export const FilePreviewModal: React.FC<FilePreviewModalProps> = (p) => {
             )}
           </div>
 
-          {/* 元信息：缩略图（可选）+ 分类/大小/修改时间/路径；裂图后不再渲染 */}
+          {/* 元信息：非图片类型才展示侧栏缩略图，避免与主图重复；裂图后不再渲染 */}
           <div className="lg:col-span-4 p-6 flex flex-col space-y-4">
-            {file.thumbnailUrl && !sidebarThumbFailed && (
+            {!isImage && file.thumbnailUrl && !sidebarThumbFailed && (
               <div>
                 <span className="block text-xs text-slate-500 dark:text-slate-400 mb-1.5">{t.files.detailThumbnail}</span>
                 <img

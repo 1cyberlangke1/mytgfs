@@ -1,4 +1,4 @@
-import React, { useEffect, useRef } from 'react';
+import React, { useEffect, useMemo, useRef } from 'react';
 import * as SwitchPrimitive from '@radix-ui/react-switch';
 import { cva, type VariantProps } from 'class-variance-authority';
 import { clsx, type ClassValue } from 'clsx';
@@ -20,23 +20,23 @@ export function cn(...inputs: ClassValue[]) {
  */
 export const IOS_SPRING = {
   type: 'spring' as const,
-  stiffness: 520,
-  damping: 32,
-  mass: 0.55,
+  stiffness: 560,
+  damping: 36,
+  mass: 0.5,
 };
 
 export const IOS_SOFT_SPRING = {
   type: 'spring' as const,
-  stiffness: 440,
-  damping: 30,
-  mass: 0.65,
+  stiffness: 480,
+  damping: 34,
+  mass: 0.55,
 };
 
 export const IOS_BOUNCE_SPRING = {
   type: 'spring' as const,
-  stiffness: 680,
-  damping: 22,
-  mass: 0.45,
+  stiffness: 720,
+  damping: 28,
+  mass: 0.4,
 };
 
 /**
@@ -49,17 +49,17 @@ export function useInterruptibleViewSpring(triggerKey: string | number) {
   const rawScale = useMotionValue(1);
   const rawOpacity = useMotionValue(1);
 
-  const y = useSpring(rawY, { stiffness: 520, damping: 34, mass: 0.5 });
-  const scale = useSpring(rawScale, { stiffness: 560, damping: 32, mass: 0.48 });
-  const opacity = useSpring(rawOpacity, { stiffness: 480, damping: 35, mass: 0.4 });
+  const y = useSpring(rawY, { stiffness: 620, damping: 38, mass: 0.42 });
+  const scale = useSpring(rawScale, { stiffness: 640, damping: 38, mass: 0.42 });
+  const opacity = useSpring(rawOpacity, { stiffness: 580, damping: 38, mass: 0.36 });
 
   useEffect(() => {
     if (prevKeyRef.current !== triggerKey) {
       prevKeyRef.current = triggerKey;
-      // Inject instantaneous impulse into existing spring without destroying velocity
-      rawY.jump(10);
-      rawScale.jump(0.982);
-      rawOpacity.jump(0.72);
+      // Inject crisp impulse into existing spring without destroying velocity
+      rawY.jump(6);
+      rawScale.jump(0.992);
+      rawOpacity.jump(0.85);
 
       rawY.set(0);
       rawScale.set(1);
@@ -67,7 +67,7 @@ export function useInterruptibleViewSpring(triggerKey: string | number) {
     }
   }, [triggerKey, rawY, rawScale, rawOpacity]);
 
-  return { y, scale, opacity };
+  return useMemo(() => ({ y, scale, opacity }), [y, scale, opacity]);
 }
 
 const buttonVariants = cva(
@@ -109,73 +109,22 @@ export interface ButtonProps
 }
 
 /**
- * Tactile iOS Button with continuous velocity-preserving spring scale & y-impulse.
- * Even a 20ms tap produces a visible elastic press-and-rebound curve, and rapid
- * clicks interrupt mid-flight smoothly.
+ * Tactile iOS Button with spring scale & y-impulse.
+ * Uses Motion gestures directly without allocating per-button MotionValue/Spring hooks.
  */
 export const Button = React.forwardRef<HTMLButtonElement, ButtonProps>(
-  ({ className, variant, size, children, disabled, onPointerDown, onPointerUp, onPointerLeave, ...props }, ref) => {
-    const rawScale = useMotionValue(1);
-    const rawY = useMotionValue(0);
-    const scale = useSpring(rawScale, { stiffness: 720, damping: 20, mass: 0.42 });
-    const y = useSpring(rawY, { stiffness: 720, damping: 22, mass: 0.42 });
-    const releaseTimerRef = useRef<number | null>(null);
-
-    useEffect(() => {
-      return () => {
-        if (releaseTimerRef.current) window.clearTimeout(releaseTimerRef.current);
-      };
-    }, []);
-
-    const handlePointerDown = (e: React.PointerEvent<HTMLButtonElement>) => {
-      if (!disabled) {
-        if (releaseTimerRef.current) window.clearTimeout(releaseTimerRef.current);
-        rawScale.set(0.89);
-        rawY.set(1.5);
-      }
-      onPointerDown?.(e);
-    };
-
-    const triggerSpringRelease = () => {
-      if (disabled) return;
-      if (releaseTimerRef.current) window.clearTimeout(releaseTimerRef.current);
-      // Ensure even a 15ms fast click reaches a visible squish depth before rebounding with overshoot
-      releaseTimerRef.current = window.setTimeout(() => {
-        rawScale.set(1);
-        rawY.set(0);
-      }, 65);
-    };
-
-    const handlePointerUp = (e: React.PointerEvent<HTMLButtonElement>) => {
-      triggerSpringRelease();
-      onPointerUp?.(e);
-    };
-
-    const handlePointerLeave = (e: React.PointerEvent<HTMLButtonElement>) => {
-      if (!disabled) {
-        rawScale.set(1);
-        rawY.set(0);
-      }
-      onPointerLeave?.(e);
-    };
-
-    return (
-      <motion.button
-        ref={ref}
-        style={{ scale, y }}
-        whileHover={disabled ? undefined : { scale: 1.025 }}
-        transition={IOS_BOUNCE_SPRING}
-        disabled={disabled}
-        onPointerDown={handlePointerDown}
-        onPointerUp={handlePointerUp}
-        onPointerLeave={handlePointerLeave}
-        className={cn(buttonVariants({ variant, size, className }))}
-        {...props}
-      >
-        {children}
-      </motion.button>
-    );
-  }
+  ({ className, variant, size, children, disabled, ...props }, ref) => (
+    <motion.button
+      ref={ref}
+      whileTap={disabled ? undefined : { scale: 0.96 }}
+      transition={IOS_BOUNCE_SPRING}
+      disabled={disabled}
+      className={cn(buttonVariants({ variant, size, className }))}
+      {...props}
+    >
+      {children}
+    </motion.button>
+  )
 );
 Button.displayName = 'Button';
 
@@ -221,52 +170,40 @@ export const Switch: React.FC<SwitchProps> = ({
   onCheckedChange,
   ariaLabel,
   disabled = false,
-}) => {
-  const rawScale = useMotionValue(1);
-  const scale = useSpring(rawScale, { stiffness: 680, damping: 20, mass: 0.4 });
-
-  return (
-    <SwitchPrimitive.Root
-      id={id}
-      checked={checked}
-      onCheckedChange={(next) => {
-        rawScale.jump(0.9);
-        rawScale.set(1);
-        onCheckedChange(next);
-      }}
-      aria-label={ariaLabel}
-      disabled={disabled}
-      asChild
+}) => (
+  <SwitchPrimitive.Root
+    id={id}
+    checked={checked}
+    onCheckedChange={onCheckedChange}
+    aria-label={ariaLabel}
+    disabled={disabled}
+    asChild
+  >
+    <motion.button
+      type="button"
+      whileTap={disabled ? undefined : { scale: 0.94 }}
+      transition={IOS_BOUNCE_SPRING}
+      className={cn(
+        'peer inline-flex h-[28px] w-[48px] shrink-0 cursor-pointer items-center justify-start rounded-full p-[2px] transition-colors duration-200 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500/40 disabled:cursor-not-allowed disabled:opacity-50',
+        checked ? 'bg-[#34C759] dark:bg-[#30D158]' : 'bg-zinc-200 dark:bg-zinc-700'
+      )}
     >
-      <motion.button
-        type="button"
-        style={{ scale }}
-        whileTap={disabled ? undefined : { scale: 0.92 }}
-        transition={IOS_BOUNCE_SPRING}
-        className={cn(
-          'peer inline-flex h-[28px] w-[48px] shrink-0 cursor-pointer items-center rounded-full p-[2px] transition-colors duration-200 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500/40 disabled:cursor-not-allowed disabled:opacity-50',
-          checked
-            ? 'bg-[#34C759] dark:bg-[#30D158] justify-end'
-            : 'bg-zinc-200 dark:bg-zinc-700 justify-start'
-        )}
-      >
-        <SwitchPrimitive.Thumb asChild>
-          <motion.span
-            layout
-            whileTap={{ width: 28 }}
-            transition={{
-              type: 'spring',
-              stiffness: 580,
-              damping: 30,
-              mass: 0.5,
-            }}
-            className="pointer-events-none block h-[24px] w-[24px] rounded-full bg-white shadow-md ring-0"
-          />
-        </SwitchPrimitive.Thumb>
-      </motion.button>
-    </SwitchPrimitive.Root>
-  );
-};
+      <SwitchPrimitive.Thumb asChild>
+        <motion.span
+          initial={false}
+          animate={{ x: checked ? 20 : 0 }}
+          transition={{
+            type: 'spring',
+            stiffness: 620,
+            damping: 32,
+            mass: 0.45,
+          }}
+          className="pointer-events-none block h-[24px] w-[24px] rounded-full bg-white shadow-md ring-0"
+        />
+      </SwitchPrimitive.Thumb>
+    </motion.button>
+  </SwitchPrimitive.Root>
+);
 
 
 export interface InputProps extends React.InputHTMLAttributes<HTMLInputElement> {}

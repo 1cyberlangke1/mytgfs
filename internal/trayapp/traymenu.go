@@ -1,6 +1,6 @@
 package trayapp
 
-// 托盘菜单与悬浮提示：菜单重建销毁旧对象防句柄泄漏，tooltip 自适应采样。
+// 托盘菜单与悬浮提示：跨平台菜单项构造与 tooltip 自适应采样。
 
 import (
 	"fmt"
@@ -9,13 +9,26 @@ import (
 	"strings"
 	"time"
 
-	"github.com/wailsapp/wails/v3/pkg/application"
-
 	"mytgfs/internal/i18n"
 	"mytgfs/internal/logging"
 	"mytgfs/internal/queue"
 	"mytgfs/internal/vfs"
 )
+
+// trayMenuEntry 是跨平台托盘菜单项的纯数据描述。
+type trayMenuEntry struct {
+	label     string
+	disabled  bool
+	separator bool
+	onClick   func()
+}
+
+// platformTray 抽象各平台系统托盘：Windows 走原生 Win32（复刻 Magpie），其余桌面平台走 Wails。
+type platformTray interface {
+	SetTooltip(text string)
+	SetMenu(entries []trayMenuEntry)
+	Close()
+}
 
 // tipSample 是一次上传进度采样。
 type tipSample struct {
@@ -47,58 +60,59 @@ func (rt *trayRuntime) readVolumeUsages() []volumeUsage {
 	return out
 }
 
-func (rt *trayRuntime) buildMenu(usages []volumeUsage) *application.Menu {
-	menu := rt.wailsApp.NewMenu()
+func (rt *trayRuntime) buildMenuEntries(usages []volumeUsage) []trayMenuEntry {
 	rt.stateMu.Lock()
 	text := rt.connText
 	rt.stateMu.Unlock()
-	rt.statusItem = menu.Add(text)
-	rt.statusItem.SetEnabled(false)
+
+	entries := make([]trayMenuEntry, 0, len(usages)+6)
+	entries = append(entries, trayMenuEntry{label: text, disabled: true})
 
 	if len(usages) > 0 {
-		menu.AddSeparator()
+		entries = append(entries, trayMenuEntry{separator: true})
 		// 每卷一项：名字 + 已用容量，点击直接打开该卷文件页
 		for _, u := range usages {
 			name := u.name
-			menu.Add(volumeMenuLabel(name, u.used)).OnClick(func(*application.Context) {
-				rt.openVolume(name)
+			entries = append(entries, trayMenuEntry{
+				label: volumeMenuLabel(name, u.used),
+				onClick: func() {
+					rt.openVolume(name)
+				},
 			})
 		}
 	}
 
-	menu.AddSeparator()
-	menu.Add(i18n.T("tray.menu.open")).OnClick(func(*application.Context) {
-		rt.showWindow()
-	})
-	menu.AddSeparator()
-	menu.Add(i18n.T("tray.menu.quit")).OnClick(func(*application.Context) {
-		// 先停卷协程再退出，避免关到一半的索引
-		rt.unmountAll()
-		rt.rootCancel()
-		rt.wailsApp.Quit()
-	})
-	rt.trayMenu = menu
-	return menu
+	entries = append(entries,
+		trayMenuEntry{separator: true},
+		trayMenuEntry{
+			label:   i18n.T("tray.menu.open"),
+			onClick: rt.showWindow,
+		},
+		trayMenuEntry{separator: true},
+		trayMenuEntry{
+			label: i18n.T("tray.menu.quit"),
+			onClick: func() {
+				// 先停卷协程再退出，避免关到一半的索引
+				rt.unmountAll()
+				rt.rootCancel()
+				rt.wailsApp.Quit()
+			},
+		},
+	)
+	return entries
 }
 
-// rebuildMenu 重建托盘菜单并销毁旧菜单。
+// rebuildMenu 刷新托盘菜单快照。
 //
 // 输入：无
 // 输出：无
-// 预期：先把新菜单交给托盘再销毁旧对象释放原生句柄；同一对象不销毁
+// 预期：更新菜单项供下次右键同步构建原生菜单，不中断当前交互
 func (rt *trayRuntime) rebuildMenu() {
-	if rt.sysTray == nil {
+	if rt.tray == nil {
 		return
 	}
 	usages := rt.readVolumeUsages()
-	rt.uiUpdate(func() {
-		old := rt.trayMenu
-		next := rt.buildMenu(usages)
-		rt.sysTray.SetMenu(next)
-		if old != nil && old != next {
-			old.Destroy()
-		}
-	})
+	rt.tray.SetMenu(rt.buildMenuEntries(usages))
 }
 
 // usageLines 返回状态与每卷占用；调用方必须持有 rt.tipMu。
@@ -219,9 +233,8 @@ func (rt *trayRuntime) startTooltipLoop() {
 		wasActive = active
 		if text != last {
 			last = text
-			tip := text
-			if rt.sysTray != nil {
-				rt.uiUpdate(func() { rt.sysTray.SetTooltip(tip) })
+			if rt.tray != nil {
+				rt.tray.SetTooltip(text)
 			}
 		}
 		if want := tooltipInterval(active); want != interval {

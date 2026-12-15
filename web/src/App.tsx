@@ -1,6 +1,6 @@
-import React, { Suspense, lazy, useEffect, useMemo, useRef, useState } from 'react';
+import React, { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { FolderTree, HardDriveDownload, LayoutDashboard, Moon, Monitor, Sliders, Smartphone, Sun } from 'lucide-react';
-import { motion } from 'motion/react';
+import { MotionConfig } from 'motion/react';
 import type { DownloadItem, FileItem, Locale, NavTab, SettingValue, ThemeMode } from './types';
 import { computeOverviewSummary } from './utils/fsLogic';
 import { loadShortcuts, saveShortcuts, type ShortcutMap } from './utils/shortcuts';
@@ -10,8 +10,6 @@ import { DICTIONARY, LOCALE_OPTIONS, getLocaleMeta, i18next, type Translations }
 import { localFileURL, saveSettings } from './api';
 import { ProblemBanner } from './components/ProblemBanner';
 import { ToastStack } from './components/ToastStack';
-import { useInterruptibleViewSpring } from './components/ui';
-import { WindowCustomScrollbar } from './components/CustomScrollbar';
 import { AppSidebar } from './components/AppSidebar';
 import { PhoneTabBar, PhoneTopBar } from './components/PhoneChrome';
 import { STORAGE_KEYS, loadFromStorage, saveToStorage, urlParam } from './utils/storage';
@@ -108,7 +106,7 @@ export default function App() {
   });
 
   const summary = useMemo(() => computeOverviewSummary(volumes, files), [volumes, files]);
-  const viewSpring = useInterruptibleViewSpring(activeTab);
+  const mainRef = useRef<HTMLElement | null>(null);
   const { handleCreateFolder, handleRenameMoveItem, handleBatchMoveItems, handleDeleteItems } = useFileActions({
     files, t, locale, pushToast, dismissToast, reloadFiles,
   });
@@ -136,6 +134,7 @@ export default function App() {
 
   useEffect(() => {
     saveToStorage(STORAGE_KEYS.tab, activeTab);
+    mainRef.current?.scrollTo({ top: 0 });
   }, [activeTab]);
 
   useEffect(() => {
@@ -181,19 +180,34 @@ export default function App() {
     );
 
   // handleRefresh 手动刷新状态、文件列表与下载任务
-  const handleRefresh = async (): Promise<void> => {
+  const handleRefresh = useCallback(async (): Promise<void> => {
     const names = await reloadState();
     if (names && names.length > 0) await reloadFiles(names);
     await reloadDownloads();
-  };
+  }, [reloadState, reloadFiles, reloadDownloads]);
 
-  const navAll: { id: NavTab; label: string; icon: React.ReactNode }[] = [
-    { id: 'overview', label: t.nav.overview, icon: <LayoutDashboard className="w-4 h-4 shrink-0" /> },
-    { id: 'files', label: t.nav.files, icon: <FolderTree className="w-4 h-4 shrink-0" /> },
-    { id: 'settings', label: t.nav.settings, icon: <Sliders className="w-4 h-4 shrink-0" /> },
-    { id: 'downloads', label: t.nav.downloads, icon: <HardDriveDownload className="w-4 h-4 shrink-0" /> },
-  ];
-  const navItems = navAll.filter((item) => item.id !== 'downloads' || platformCaps.downloads);
+  const handleSelectVolumeAndBrowse = useCallback((volId: string) => {
+    selectVolume(volId);
+    setCurrentFolderId(null);
+    setActiveTab('files');
+  }, [selectVolume, setCurrentFolderId]);
+
+  const handleChangeVolume = useCallback((volId: string) => {
+    selectVolume(volId);
+    setCurrentFolderId(null);
+  }, [selectVolume, setCurrentFolderId]);
+
+  const handleNotifyError = useCallback((msg: string) => pushToast(msg, 'error'), [pushToast]);
+
+  const navItems = useMemo<{ id: NavTab; label: string; icon: React.ReactNode }[]>(() => {
+    const navAll: { id: NavTab; label: string; icon: React.ReactNode }[] = [
+      { id: 'overview', label: t.nav.overview, icon: <LayoutDashboard className="w-4 h-4 shrink-0" /> },
+      { id: 'files', label: t.nav.files, icon: <FolderTree className="w-4 h-4 shrink-0" /> },
+      { id: 'settings', label: t.nav.settings, icon: <Sliders className="w-4 h-4 shrink-0" /> },
+      { id: 'downloads', label: t.nav.downloads, icon: <HardDriveDownload className="w-4 h-4 shrink-0" /> },
+    ];
+    return navAll.filter((item) => item.id !== 'downloads' || platformCaps.downloads);
+  }, [t.nav.overview, t.nav.files, t.nav.settings, t.nav.downloads]);
 
   // 主题按钮显示当前档位，点一下切到下一档：浅色 → 深色 → 跟随系统
   const themeNext: ThemeMode = theme === 'light' ? 'dark' : theme === 'dark' ? 'system' : 'light';
@@ -202,13 +216,16 @@ export default function App() {
   const PhoneThemeIcon = theme === 'light' ? Sun : theme === 'dark' ? Moon : Smartphone;
   const themeLabel = theme === 'light' ? t.header.themeLight : theme === 'dark' ? t.header.themeDark : t.header.themeSystem;
   const themeIconClass = `shrink-0 ${theme === 'light' ? 'text-amber-400' : 'text-zinc-700 dark:text-zinc-300'}`;
-  const cycleNextLocale = () => {
-    const idx = LOCALE_OPTIONS.findIndex((o) => o.id === locale);
-    setLocale(LOCALE_OPTIONS[(idx + 1) % LOCALE_OPTIONS.length]!.id);
-  };
+  const cycleNextLocale = useCallback(() => {
+    setLocale((prev) => {
+      const idx = LOCALE_OPTIONS.findIndex((o) => o.id === prev);
+      return LOCALE_OPTIONS[(idx + 1) % LOCALE_OPTIONS.length]!.id;
+    });
+  }, []);
 
   return (
-    <div dir={localeMeta.dir} className="min-h-screen flex flex-col bg-[#F5F5F7] dark:bg-[#090A0F] text-zinc-900 dark:text-zinc-100">
+    <MotionConfig reducedMotion="user">
+    <div dir={localeMeta.dir} className="min-h-screen md:h-screen md:overflow-hidden flex flex-col bg-[#F5F5F7] dark:bg-[#090A0F] text-zinc-900 dark:text-zinc-100">
       {/* 纯键盘用户按 Tab 第一下就跳到正文，跳过整排导航 */}
       <a
         href="#main"
@@ -231,7 +248,7 @@ export default function App() {
         setTheme={setTheme}
       />
 
-      <div className="flex-1 flex min-w-0">
+      <div className="flex-1 flex min-w-0 md:min-h-0 md:overflow-hidden">
         <AppSidebar
           t={t}
           locale={locale}
@@ -256,9 +273,23 @@ export default function App() {
           setTheme={setTheme}
         />
 
-        <WindowCustomScrollbar />
-
-        <main id="main" tabIndex={-1} className="flex-1 min-w-0 px-3.5 sm:px-6 lg:px-8 pt-4 sm:pt-7 pb-24 md:pb-8 max-w-5xl mx-auto w-full outline-none">
+        <main
+          ref={mainRef}
+          id="main"
+          tabIndex={-1}
+          className={
+            activeTab === 'files'
+              ? 'flex-1 min-w-0 md:min-h-0 md:overflow-hidden md:flex md:flex-col outline-none'
+              : 'flex-1 min-w-0 md:min-h-0 md:overflow-y-auto md:overscroll-y-contain custom-scrollbar outline-none'
+          }
+        >
+          <div
+            className={
+              activeTab === 'files'
+                ? 'px-3.5 sm:px-6 lg:px-8 pt-4 sm:pt-7 pb-24 md:pb-5 max-w-5xl mx-auto w-full md:flex-1 md:min-h-0 md:flex md:flex-col'
+                : 'px-3.5 sm:px-6 lg:px-8 pt-4 sm:pt-7 pb-24 md:pb-8 max-w-5xl mx-auto w-full'
+            }
+          >
           <ProblemBanner
             messages={problemList}
             title={t.errors.title}
@@ -267,7 +298,10 @@ export default function App() {
             onRetry={retryLoad}
             onDismiss={() => setProblems({})}
           />
-          <motion.div style={{ y: viewSpring.y, scale: viewSpring.scale, opacity: viewSpring.opacity, transformOrigin: 'top center' }}>
+          <div
+            key={activeTab}
+            className={activeTab === 'files' ? 'view-enter md:flex-1 md:min-h-0 md:flex md:flex-col' : 'view-enter'}
+          >
             <Suspense fallback={<div className="py-16" aria-hidden="true" />}>
               {activeTab === 'overview' && (
                 <OverviewView
@@ -278,11 +312,7 @@ export default function App() {
                   summary={summary}
                   transfers={transfers}
                   activeVolumeId={activeVolumeId}
-                  onSelectVolumeAndBrowse={(volId) => {
-                    selectVolume(volId);
-                    setCurrentFolderId(null);
-                    setActiveTab('files');
-                  }}
+                  onSelectVolumeAndBrowse={handleSelectVolumeAndBrowse}
                   onUploadFiles={handleUploadFiles}
                   onToggleTransferPause={handleToggleTransferPause}
                   onRetryTransfer={handleRetryTransfer}
@@ -301,10 +331,7 @@ export default function App() {
                   locale={locale}
                   volumes={volumes}
                   activeVolumeId={activeVolumeId}
-                  onChangeVolume={(volId) => {
-                    selectVolume(volId);
-                    setCurrentFolderId(null);
-                  }}
+                  onChangeVolume={handleChangeVolume}
                   currentFolderId={currentFolderId}
                   onNavigateFolder={setCurrentFolderId}
                   files={files}
@@ -316,7 +343,7 @@ export default function App() {
                   canPickPaths={platformCaps.pickPaths}
                   onNewTextFile={() => setTextDraft({ initial: '' })}
                   onPasteClipboard={() => void handleClipboardUpload()}
-                  onNotifyError={(msg) => pushToast(msg, 'error')}
+                  onNotifyError={handleNotifyError}
                   onCreateFolder={handleCreateFolder}
                   onRenameMoveItem={handleRenameMoveItem}
                   onBatchMoveItems={handleBatchMoveItems}
@@ -354,7 +381,7 @@ export default function App() {
                     shortcuts={shortcuts}
                     onChangeShortcuts={handleChangeShortcuts}
                     onSaveSettings={handleSaveSettings}
-                    onNotifyError={(msg) => pushToast(msg, 'error')}
+                    onNotifyError={handleNotifyError}
                   />
                 </div>
               )}
@@ -375,7 +402,8 @@ export default function App() {
                 />
               )}
             </Suspense>
-          </motion.div>
+          </div>
+          </div>
         </main>
       </div>
 
@@ -436,5 +464,6 @@ export default function App() {
         }}
       />
     </div>
+    </MotionConfig>
   );
 }

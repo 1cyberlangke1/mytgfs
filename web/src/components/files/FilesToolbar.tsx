@@ -265,7 +265,9 @@ export const FilesToolbar: React.FC<FilesToolbarProps> = ({
         </label>
         <Select id="page-size-select" value={String(pageSize)} onChange={(e) => onPageSizeChange(Number(e.target.value))} className="h-8 text-xs" title={t.files.pageSize}>
           {PAGE_SIZE_OPTIONS.map((n) => (
-            <option key={n} value={n} className="bg-white dark:bg-zinc-900">{formatNumber(n, locale)}</option>
+            <option key={n} value={n} className="bg-white dark:bg-zinc-900">
+              {t.files.pageSizeOption.replace('{n}', formatNumber(n, locale))}
+            </option>
           ))}
         </Select>
         <div className="inline-flex items-center p-0.5 rounded-lg bg-zinc-100 dark:bg-zinc-800/80">
