@@ -147,17 +147,40 @@ func TestStartConcurrentPauseCancelClose(t *testing.T) {
 		t.Fatal(err)
 	}
 	gate := make(chan struct{})
-	var openWG sync.WaitGroup
+	var mu sync.Mutex
+	cond := sync.NewCond(&mu)
+	closed := false
+	openCount := 0
+	decOpen := func() {
+		mu.Lock()
+		openCount--
+		if openCount == 0 {
+			cond.Broadcast()
+		}
+		mu.Unlock()
+	}
 	t.Cleanup(func() {
 		close(gate)
-		openWG.Wait()
+		mu.Lock()
+		closed = true
+		for openCount > 0 {
+			cond.Wait()
+		}
+		mu.Unlock()
 	})
 	openGated := func(_ context.Context, p string) (vfs.File, error) {
+		mu.Lock()
+		if closed {
+			mu.Unlock()
+			return nil, context.Canceled
+		}
+		openCount++
+		mu.Unlock()
 		f, err := os.Open(filepath.Join(src, filepath.FromSlash(p)))
 		if err != nil {
+			decOpen()
 			return nil, err
 		}
-		openWG.Add(1)
 		return &trackedGatedFile{
 			gatedFile: &gatedFile{
 				File:    f,
@@ -165,7 +188,7 @@ func TestStartConcurrentPauseCancelClose(t *testing.T) {
 				gate:    gate,
 				once:    new(sync.Once),
 			},
-			onClose: openWG.Done,
+			onClose: decOpen,
 		}, nil
 	}
 
