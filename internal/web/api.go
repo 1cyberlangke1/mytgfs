@@ -18,6 +18,7 @@ package web
 //	POST /api/sync             立即增量同步
 
 import (
+	"bytes"
 	"encoding/json"
 	"io"
 	"net/http"
@@ -134,12 +135,38 @@ func replyJSON(w http.ResponseWriter, code int, v any) {
 	replyJSONWithCache(w, code, v, "no-store")
 }
 
+// jsonBufMaxCap 是 JSON 响应缓冲池回收上限（64 KiB），超过则丢弃以防大响应常驻内存。
+const jsonBufMaxCap = 64 << 10
+
+var jsonBufPool = sync.Pool{
+	New: func() any {
+		return bytes.NewBuffer(make([]byte, 0, 1024))
+	},
+}
+
+func getJSONBuf() *bytes.Buffer {
+	b := jsonBufPool.Get().(*bytes.Buffer)
+	b.Reset()
+	return b
+}
+
+func putJSONBuf(b *bytes.Buffer) {
+	if b == nil || b.Cap() > jsonBufMaxCap {
+		return
+	}
+	b.Reset()
+	jsonBufPool.Put(b)
+}
+
 // replyJSONWithCache 输出带指定 Cache-Control 的 JSON 响应。
 func replyJSONWithCache(w http.ResponseWriter, code int, v any, cacheControl string) {
+	buf := getJSONBuf()
+	defer putJSONBuf(buf)
+	_ = json.NewEncoder(buf).Encode(v)
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	w.Header().Set("Cache-Control", cacheControl)
 	w.WriteHeader(code)
-	_ = json.NewEncoder(w).Encode(v)
+	_, _ = w.Write(buf.Bytes())
 }
 
 // opFailed 把「本地化的操作名 + 上游原因」拼成一句人话。

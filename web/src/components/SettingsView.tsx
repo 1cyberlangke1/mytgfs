@@ -385,6 +385,60 @@ function ThumbnailsCard(p: {
   );
 }
 
+function LightweightModeCard(p: {
+  t: Translations;
+  settings: AppSettings;
+  onSaveSettings: (values: Record<string, SettingValue>) => Promise<void>;
+  onNotifyError: (msg: string) => void;
+}) {
+  const { t, settings, onSaveSettings, onNotifyError } = p;
+  const rawLightweight = settings.values.lightweight_mode ?? settings.values['tray.lightweight_mode'];
+  const [lightweightMode, setLightweightMode] = useState(() =>
+    resolveBoolSetting(settings.lightweight_mode, rawLightweight)
+  );
+  const [busy, setBusy] = useState(false);
+
+  useEffect(() => {
+    setLightweightMode(resolveBoolSetting(settings.lightweight_mode, rawLightweight));
+  }, [settings.lightweight_mode, rawLightweight]);
+
+  const toggle = (on: boolean) => {
+    const prev = lightweightMode;
+    setLightweightMode(on);
+    setBusy(true);
+    onSaveSettings({ lightweight_mode: on })
+      .catch((err) => {
+        setLightweightMode(prev);
+        onNotifyError(errText(err));
+      })
+      .finally(() => setBusy(false));
+  };
+
+  return (
+    <section className="surface-card rounded-2xl p-6 space-y-4">
+      <h2 className="text-sm font-semibold text-zinc-950 dark:text-white">{t.settings.lightweightModeTitle}</h2>
+      <div className="flex items-center justify-between gap-4">
+        <div className="min-w-0 space-y-1">
+          <p className="text-xs font-medium text-zinc-700 dark:text-zinc-300">{t.settings.lightweightModeLabel}</p>
+          <p className="text-[11px] break-words text-zinc-500 dark:text-zinc-400">{t.settings.lightweightModeHint}</p>
+        </div>
+        <div className="flex items-center gap-2 shrink-0">
+          <Switch
+            id="setting-lightweight_mode"
+            checked={lightweightMode}
+            disabled={busy}
+            onCheckedChange={toggle}
+            ariaLabel={t.settings.lightweightModeLabel}
+          />
+          <span className="text-xs text-zinc-500 dark:text-zinc-400">
+            {lightweightMode ? t.settings.boolOn : t.settings.boolOff}
+          </span>
+        </div>
+      </div>
+    </section>
+  );
+}
+
 interface SettingsViewProps {
   t: Translations;
   locale: Locale;
@@ -396,6 +450,8 @@ interface SettingsViewProps {
   canSetDownloadsDir: boolean;
   /** 移动端/安卓宿主专属通知栏进度开关 */
   canNotifyAndroidProgress?: boolean;
+  /** 桌面托盘轻量模式开关：安卓端不渲染 */
+  canLightweightMode?: boolean;
   shortcuts: ShortcutMap;
   onChangeShortcuts: (next: ShortcutMap) => void;
   onSaveSettings: (values: Record<string, SettingValue>) => Promise<void>;
@@ -411,6 +467,7 @@ export const SettingsView: React.FC<SettingsViewProps> = (p) => {
     canUseShortcuts,
     canSetDownloadsDir,
     canNotifyAndroidProgress = platformCaps.androidProgressNotification,
+    canLightweightMode = platformCaps.lightweightMode,
     shortcuts,
     onChangeShortcuts,
     onSaveSettings,
@@ -430,6 +487,15 @@ export const SettingsView: React.FC<SettingsViewProps> = (p) => {
       <h1 className="text-xl sm:text-2xl font-semibold tracking-tight text-zinc-950 dark:text-white">{t.settings.title}</h1>
 
       {canAutostart && <AutostartCard t={t} onNotifyError={onNotifyError} />}
+
+      {canLightweightMode && (
+        <LightweightModeCard
+          t={t}
+          settings={settings}
+          onSaveSettings={onSaveSettings}
+          onNotifyError={onNotifyError}
+        />
+      )}
 
       <NotificationsCard
         t={t}

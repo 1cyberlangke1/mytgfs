@@ -295,7 +295,10 @@
     "notifyAndroidProgressHint": "Display live upload and download progress in the Android notification shade",
     "thumbnailsTitle": "Media & thumbnails",
     "backfillThumbOnDownloadLabel": "Auto-generate missing thumbnails on download",
-    "backfillThumbOnDownloadHint": "Automatically create lightweight thumbnails when downloading images or videos that lack one"
+    "backfillThumbOnDownloadHint": "Automatically create lightweight thumbnails when downloading images or videos that lack one",
+    "lightweightModeTitle": "Window & memory",
+    "lightweightModeLabel": "Lightweight Mode",
+    "lightweightModeHint": "Releases ~100 MB of memory 1 minute after closing the window; tray, background sync, and transfers keep running, and the page reloads when reopened"
   },
   "settingSections": {
     "web": "Panel",

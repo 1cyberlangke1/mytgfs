@@ -67,6 +67,8 @@ export const platformCaps = {
   coverPicker: isAndroid,
   /** 移动端通知栏实时传输进度：仅安卓宿主支持 */
   androidProgressNotification: isAndroid,
+  /** 轻量模式：桌面端窗口关闭 1 分钟后释放 WebView 内存，安卓无托盘窗口不渲染 */
+  lightweightMode: !isAndroid,
 } as const;
 
 // WailsJsBridge 是安卓宿主注入的 JavascriptInterface（window.mytgfsNative）。

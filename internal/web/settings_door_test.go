@@ -95,3 +95,81 @@ func TestSettingsGETReturnsSchemaAndValues(t *testing.T) {
 		t.Fatalf("mount.sync_seconds = %q; want 15", out.Values["mount.sync_seconds"])
 	}
 }
+
+// TestSettingsLightweightModeRoundTripAndHook 验证 /api/settings 对 lightweight_mode 的默认值、
+// GET/PUT/POST 别名往返以及 OnSettingsChanged 回调。
+func TestSettingsLightweightModeRoundTripAndHook(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.toml")
+	if err := os.WriteFile(path, []byte("[web]\nport = 8720\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var hookCalls []bool
+	h := handleAPISettings(path, Options{
+		OnSettingsChanged: func(cur config.Config) {
+			hookCalls = append(hookCalls, cur.LightweightMode())
+		},
+	})
+
+	// 1. 默认 GET 必须为 false
+	rec := httptest.NewRecorder()
+	h(rec, httptest.NewRequest(http.MethodGet, "/api/settings", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET status = %d, body = %s", rec.Code, rec.Body.String())
+	}
+	var out struct {
+		Values          map[string]string `json:"values"`
+		LightweightMode *bool             `json:"lightweight_mode"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil {
+		t.Fatalf("unmarshal GET: %v", err)
+	}
+	if out.LightweightMode == nil || *out.LightweightMode {
+		t.Fatalf("default lightweight_mode = %v, want false", out.LightweightMode)
+	}
+	if out.Values["tray.lightweight_mode"] != "false" {
+		t.Fatalf("values[tray.lightweight_mode] = %q, want false", out.Values["tray.lightweight_mode"])
+	}
+
+	// 2. PUT 顶层字段开启，触发 OnSettingsChanged(true)
+	recPut := httptest.NewRecorder()
+	h(recPut, httptest.NewRequest(http.MethodPut, "/api/settings", strings.NewReader(`{"lightweight_mode":true}`)))
+	if recPut.Code != http.StatusOK {
+		t.Fatalf("PUT true status = %d, body = %s", recPut.Code, recPut.Body.String())
+	}
+	if len(hookCalls) != 1 || !hookCalls[0] {
+		t.Fatalf("OnSettingsChanged after PUT true = %v, want [true]", hookCalls)
+	}
+
+	rec2 := httptest.NewRecorder()
+	h(rec2, httptest.NewRequest(http.MethodGet, "/api/settings", nil))
+	out.LightweightMode = nil
+	if err := json.Unmarshal(rec2.Body.Bytes(), &out); err != nil {
+		t.Fatalf("unmarshal GET2: %v", err)
+	}
+	if out.LightweightMode == nil || !*out.LightweightMode {
+		t.Fatalf("after PUT true, lightweight_mode = %v, want true", out.LightweightMode)
+	}
+	if out.Values["tray.lightweight_mode"] != "true" {
+		t.Fatalf("after PUT true, values[tray.lightweight_mode] = %q, want true", out.Values["tray.lightweight_mode"])
+	}
+
+	// 3. POST 通过 values 别名关闭，触发 OnSettingsChanged(false)
+	recPost := httptest.NewRecorder()
+	h(recPost, httptest.NewRequest(http.MethodPost, "/api/settings", strings.NewReader(`{"values":{"lightweight_mode":false}}`)))
+	if recPost.Code != http.StatusOK {
+		t.Fatalf("POST false status = %d, body = %s", recPost.Code, recPost.Body.String())
+	}
+	if len(hookCalls) != 2 || hookCalls[1] {
+		t.Fatalf("OnSettingsChanged after POST false = %v, want [true false]", hookCalls)
+	}
+
+	rec3 := httptest.NewRecorder()
+	h(rec3, httptest.NewRequest(http.MethodGet, "/api/settings", nil))
+	out.LightweightMode = nil
+	if err := json.Unmarshal(rec3.Body.Bytes(), &out); err != nil {
+		t.Fatalf("unmarshal GET3: %v", err)
+	}
+	if out.LightweightMode == nil || *out.LightweightMode {
+		t.Fatalf("after POST false, lightweight_mode = %v, want false", out.LightweightMode)
+	}
+}

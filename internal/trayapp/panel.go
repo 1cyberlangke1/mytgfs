@@ -100,6 +100,9 @@ func (rt *trayRuntime) buildPanel() http.Handler {
 				tv.vf.FS.SetChunk(cur.Mount.ReadChunk())
 			}
 			logging.SetLevel(cur.Log.Level)
+			if rt.lightweight != nil {
+				rt.lightweight.OnSettingChanged(cur.LightweightMode())
+			}
 			rt.pushHub.Publish(push.TopicStatus)
 		},
 		// 建卷：重名检查、读 bot 用户名、开 user 连接、写配置都在 app 装配根

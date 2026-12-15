@@ -19,6 +19,7 @@ export const EMPTY_SETTINGS: AppSettings = {
   notify_transfer_complete: false,
   notify_android_progress: false,
   backfill_thumb_on_download: true,
+  lightweight_mode: false,
 };
 
 export const EMPTY_CAPS: PanelCaps = {
@@ -210,6 +211,10 @@ export function mergeSettings(prev: AppSettings, s: ApiSettings): AppSettings {
               values['downloads.backfill_thumb_on_download'] ??
               values['thumb.backfill_thumb_on_download']
           ),
+    lightweight_mode:
+      typeof s.lightweight_mode === 'boolean'
+        ? s.lightweight_mode
+        : parseBool(values.lightweight_mode ?? values['tray.lightweight_mode']),
   };
 }
 

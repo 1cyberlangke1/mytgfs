@@ -242,6 +242,7 @@ func TestDefaultValueMatchesRuntime(t *testing.T) {
 		{"mount.upload_parallel", strconv.Itoa(m.UploadParallelism())},
 		{"mount.read_chunk_mb", strconv.Itoa(DefaultReadChunkMB)},
 		{"log.level", DefaultLogLevel},
+		{"tray.lightweight_mode", strconv.FormatBool((Config{}).LightweightMode())},
 	}
 	for _, c := range cases {
 		if got := DefaultValue(c.key); got != c.want {
@@ -261,5 +262,64 @@ func TestDefaultValueMatchesRuntime(t *testing.T) {
 		if strings.TrimSpace(DefaultValue(s.Key)) == "" {
 			t.Errorf("键 %q 缺少默认值", s.Key)
 		}
+	}
+}
+
+// TestLightweightModeConfigRoundTrip 验证 tray.lightweight_mode 默认关闭、Schema 注册与 TOML 往返。
+func TestLightweightModeConfigRoundTrip(t *testing.T) {
+	if (Config{}).LightweightMode() {
+		t.Fatal("zero Config.LightweightMode() = true, want false")
+	}
+	if got := DefaultValue("tray.lightweight_mode"); got != "false" {
+		t.Fatalf("DefaultValue(tray.lightweight_mode) = %q, want false", got)
+	}
+	found := false
+	for _, s := range Schema() {
+		if s.Key == "tray.lightweight_mode" {
+			found = true
+			if s.Kind != "bool" {
+				t.Fatalf("tray.lightweight_mode kind = %q, want bool", s.Kind)
+			}
+		}
+	}
+	if !found {
+		t.Fatal("Schema() missing tray.lightweight_mode")
+	}
+
+	p := filepath.Join(t.TempDir(), "config.toml")
+	if err := os.WriteFile(p, []byte("[web]\nport = 8720\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := Load(p)
+	if err != nil {
+		t.Fatalf("Load default: %v", err)
+	}
+	if cfg.LightweightMode() {
+		t.Fatal("default Load LightweightMode() = true, want false")
+	}
+
+	if err := SetKey(p, "tray.lightweight_mode", "true"); err != nil {
+		t.Fatalf("SetKey true: %v", err)
+	}
+	if v, ok, err := GetKey(p, "tray.lightweight_mode"); err != nil || !ok || v != "true" {
+		t.Fatalf("GetKey true = (%q, %v, %v)", v, ok, err)
+	}
+	cfg, err = Load(p)
+	if err != nil {
+		t.Fatalf("Load true: %v", err)
+	}
+	if !cfg.LightweightMode() {
+		t.Fatal("after SetKey true, LightweightMode() = false, want true")
+	}
+
+	if err := SetKey(p, "tray.lightweight_mode", "false"); err != nil {
+		t.Fatalf("SetKey false: %v", err)
+	}
+	cfg, err = Load(p)
+	if err != nil {
+		t.Fatalf("Load false: %v", err)
+	}
+	if cfg.LightweightMode() {
+		t.Fatal("after SetKey false, LightweightMode() = true, want false")
 	}
 }

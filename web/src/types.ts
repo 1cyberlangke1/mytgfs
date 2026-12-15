@@ -89,6 +89,8 @@ export interface AppSettings {
   notify_android_progress?: boolean;
   /** 下载时自动补全缺失缩略图，默认 true */
   backfill_thumb_on_download?: boolean;
+  /** 桌面轻量模式：窗口关闭一分钟后释放 WebView 内存，默认 false */
+  lightweight_mode?: boolean;
 }
 
 export interface DownloadItem {

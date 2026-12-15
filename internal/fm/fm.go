@@ -30,6 +30,22 @@ var (
 	ErrExists = errors.New(i18n.T("err.fm_exists"))
 )
 
+// copyBufSize 是流式拷贝缓冲池的固定块大小（256 KiB），减少短命内存分配与读写往返。
+const copyBufSize = 256 << 10
+
+var copyBufPool = sync.Pool{
+	New: func() any {
+		b := make([]byte, copyBufSize)
+		return &b
+	},
+}
+
+func copyPooled(dst io.Writer, src io.Reader) (int64, error) {
+	bp := copyBufPool.Get().(*[]byte)
+	defer copyBufPool.Put(bp)
+	return io.CopyBuffer(dst, src, *bp)
+}
+
 // Entry 是一条目录项。
 type Entry struct {
 	Name string    `json:"name"`
@@ -314,7 +330,7 @@ func (m *Manager) Upload(ctx context.Context, p string, r io.Reader) error {
 	if err != nil {
 		return err
 	}
-	if _, cerr := io.Copy(f, r); cerr != nil {
+	if _, cerr := copyPooled(f, r); cerr != nil {
 		// 半份内容不能提交：底层实现支持 Abort 就丢弃临时文件
 		if a, ok := f.(interface{ Abort() error }); ok {
 			_ = a.Abort()
@@ -368,7 +384,7 @@ func (m *Manager) AdoptUpload(ctx context.Context, p, temp string, size int64, s
 	if werr != nil {
 		return 0, werr
 	}
-	if _, cerr := io.Copy(w, f); cerr != nil {
+	if _, cerr := copyPooled(w, f); cerr != nil {
 		if a, ok := w.(interface{ Abort() error }); ok {
 			_ = a.Abort()
 		} else {

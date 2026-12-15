@@ -13,13 +13,14 @@ import (
 
 // Config 是顶层配置。
 type Config struct {
-	Telegram  Telegram  `toml:"telegram"`
-	Mount     Mount     `toml:"mount"`
-	Volumes   []Volume  `toml:"volumes"`
-	Web       Web       `toml:"web"`
-	Downloads Downloads `toml:"downloads"`
-	Log       Log       `toml:"log"`
-	Notify    Notify    `toml:"notify"`
+	Telegram  Telegram   `toml:"telegram"`
+	Mount     Mount      `toml:"mount"`
+	Volumes   []Volume   `toml:"volumes"`
+	Web       Web        `toml:"web"`
+	Downloads Downloads  `toml:"downloads"`
+	Log       Log        `toml:"log"`
+	Notify    Notify     `toml:"notify"`
+	Tray      TrayConfig `toml:"tray"`
 	// NotifyTransferComplete 控制是否发送传输完成系统通知，默认关闭。
 	NotifyTransferComplete bool `toml:"notify_transfer_complete"`
 	// NotifyAndroidProgress 控制是否在 Android 通知栏显示传输进度条，默认关闭。
@@ -32,6 +33,17 @@ type Config struct {
 type Notify struct {
 	NotifyTransferComplete *bool `toml:"notify_transfer_complete"`
 	NotifyAndroidProgress  *bool `toml:"notify_android_progress"`
+}
+
+// TrayConfig 是桌面托盘运行行为配置。
+type TrayConfig struct {
+	// LightweightMode 控制窗口关闭一分钟后是否释放 WebView 内存（默认 false）。
+	LightweightMode bool `toml:"lightweight_mode"`
+}
+
+// LightweightMode 返回是否启用桌面轻量模式（默认 false）。
+func (c Config) LightweightMode() bool {
+	return c.Tray.LightweightMode
 }
 
 // TransferCompleteNotify 返回是否启用传输完成通知（默认 false）。

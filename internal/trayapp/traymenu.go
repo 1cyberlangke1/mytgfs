@@ -24,8 +24,7 @@ type tipSample struct {
 }
 
 func (rt *trayRuntime) openVolume(name string) {
-	rt.showWindow()
-	rt.win.SetURL(volumeURL(name))
+	rt.showWindowAt(volumeURL(name))
 }
 
 type volumeUsage struct {

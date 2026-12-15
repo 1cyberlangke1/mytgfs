@@ -57,11 +57,16 @@ type trayRuntime struct {
 	hmu   sync.RWMutex
 	inner http.Handler
 
-	win         *application.WebviewWindow
-	winVisible  atomic.Bool
-	dirtyHidden atomic.Bool
-	wailsApp    *application.App
-	sysTray     *application.SystemTray
+	winMu          sync.Mutex
+	win            windowHandle
+	winUnhook      func()
+	winVisible     atomic.Bool
+	dirtyHidden    atomic.Bool
+	lightweight    *lightweightController
+	createWinFn    func(targetURL string, hidden bool) (windowHandle, func())
+	revealFallback time.Duration
+	wailsApp       *application.App
+	sysTray        *application.SystemTray
 
 	ready atomic.Bool
 
@@ -184,27 +189,18 @@ func newTrayRuntime(opts Options, cfg config.Config, cfgPath string, key []byte)
 	}
 	wailsOpts := shellOptions(rt.assetsHandler(), extraServices...)
 	wailsOpts.SingleInstance = single
-	wailsOpts.Windows = application.WindowsOptions{AdditionalBrowserArgs: mergeWindowsBrowserArgs(e2eBrowserArgs())}
+	wailsOpts.Windows = application.WindowsOptions{
+		AdditionalBrowserArgs:         mergeWindowsBrowserArgs(e2eBrowserArgs()),
+		DisableQuitOnLastWindowClosed: true,
+	}
+	wailsOpts.Mac = application.MacOptions{
+		ApplicationShouldTerminateAfterLastWindowClosed: false,
+	}
+	wailsOpts.Linux = application.LinuxOptions{
+		DisableQuitOnLastWindowClosed: true,
+	}
 	rt.wailsApp = application.New(wailsOpts)
-	rt.win = rt.wailsApp.Window.NewWithOptions(application.WebviewWindowOptions{
-		Name:   "main",
-		Title:  "mytgfs",
-		Width:  1120,
-		Height: 760,
-		URL:    "/",
-	})
-	// 关窗只隐藏，托盘与后台同步继续运行；隐藏后推送只记脏标记不再 Emit，并回收空闲块缓存
-	rt.win.RegisterHook(events.Common.WindowClosing, func(e *application.WindowEvent) {
-		e.Cancel()
-		rt.winVisible.Store(false)
-		rt.win.Hide()
-		rt.pruneIdleCaches()
-	})
-	// WebView 运行时就绪后才可安全 Emit：此前 Hub 发出的 status 事件没有接收者，
-	// 首屏会永久停在挂载前的空状态。就绪时补推一次，让面板重取完整快照。
-	rt.win.OnWindowEvent(events.Common.WindowRuntimeReady, func(*application.WindowEvent) {
-		rt.pushHub.Publish(push.TopicStatus)
-	})
+	rt.win, rt.winUnhook = rt.createMainWindow("/", false)
 	// Android 生命周期同步：退后台停每 400ms 跨 JNI 推送并回收缓存，回前台走 gateOnShow 补推一次并唤醒同步
 	rt.wailsApp.Event.OnApplicationEvent(events.Android.ActivityPaused, func(*application.ApplicationEvent) {
 		rt.onEnterBackground()
@@ -242,6 +238,15 @@ func newTrayRuntime(opts Options, cfg config.Config, cfgPath string, key []byte)
 
 	// 装配根复用：开卷与写频道头像都走同一套配置/会话
 	rt.appRoot = app.New(cfg, app.Options{Push: rt.pushHub, ConfigPath: cfgPath})
+
+	// 桌面轻量模式控制器：窗口隐藏 1 分钟后释放 WebView 内存（Android 无托盘窗口不启用）
+	if runtime.GOOS != "android" {
+		rt.lightweight = newLightweightController(
+			defaultLightweightDelay,
+			func() bool { return rt.appRoot.Config().LightweightMode() },
+			rt.destroyWindowForLightweight,
+		)
+	}
 
 	// 自动同步开关：优先读内存 appRoot.Config()，避免每 15 秒重复读盘
 	rt.syncOn = SyncEnabledFrom(rt.appRoot.Config)
@@ -350,12 +355,7 @@ func (rt *trayRuntime) uiUpdate(fn func()) {
 // 输出：无
 // 预期：所有唤起主窗口的入口统一走这里
 func (rt *trayRuntime) showWindow() {
-	rt.win.Show()
-	rt.win.Focus()
-	if gateOnShow(&rt.winVisible, &rt.dirtyHidden) {
-		rt.pushHub.Publish(push.TopicStatus)
-	}
-	rt.wakeAllSync()
+	rt.showWindowAt("")
 }
 
 // rt.connKey 是状态对应的语言包键，state_code 由它映射；rt.connText 只用于展示
@@ -454,6 +454,9 @@ func (rt *trayRuntime) run() error {
 
 	defer func() {
 		rt.ready.Store(false)
+		if rt.lightweight != nil {
+			rt.lightweight.Close()
+		}
 		rt.unmountAll()
 		rt.rootCancel()
 		done := make(chan struct{})

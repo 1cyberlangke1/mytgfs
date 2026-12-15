@@ -33,6 +33,7 @@ const schema: AppSettingDef[] = [
   { key: 'log.level', kind: 'string', options: ['error', 'info', 'debug'] },
   { key: 'notify.notify_transfer_complete', kind: 'bool' },
   { key: 'notify.notify_android_progress', kind: 'bool' },
+  { key: 'tray.lightweight_mode', kind: 'bool' },
 ];
 
 const settings: AppSettings = {
@@ -332,5 +333,30 @@ describe('SettingsView', () => {
     fireEvent.click(backfillSwitch);
     await waitFor(() => expect(handlers.onNotifyError).toHaveBeenCalledWith('save failed'));
     expect(backfillSwitch.getAttribute('aria-checked')).toBe('false');
+  });
+
+  it('轻量模式仅桌面端渲染，默认关闭，切换提交 lightweight_mode 并支持失败回滚', async () => {
+    const handlers = renderView({ canLightweightMode: true });
+
+    // schema 中同名的 tray.lightweight_mode 不应在通用卡片重复渲染
+    expect(document.getElementById('setting-tray.lightweight_mode')).toBeNull();
+
+    const lwSwitch = screen.getByRole('switch', { name: t.settings.lightweightModeLabel });
+    expect(lwSwitch.getAttribute('aria-checked')).toBe('false');
+
+    fireEvent.click(lwSwitch);
+    await waitFor(() => expect(handlers.onSaveSettings).toHaveBeenCalledWith({ lightweight_mode: true }));
+    expect(lwSwitch.getAttribute('aria-checked')).toBe('true');
+
+    // 保存失败时回滚回 true 并提示错误
+    handlers.onSaveSettings.mockRejectedValueOnce(new Error('lw failed'));
+    fireEvent.click(lwSwitch);
+    await waitFor(() => expect(handlers.onNotifyError).toHaveBeenCalledWith('lw failed'));
+    expect(lwSwitch.getAttribute('aria-checked')).toBe('true');
+
+    // Android 端（canLightweightMode=false）完全不渲染轻量模式卡片
+    cleanup();
+    renderView({ canLightweightMode: false });
+    expect(screen.queryByRole('switch', { name: t.settings.lightweightModeLabel })).toBeNull();
   });
 });

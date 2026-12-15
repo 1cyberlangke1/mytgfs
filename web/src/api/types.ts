@@ -80,6 +80,7 @@ export interface ApiSettings {
   notify_transfer_complete?: boolean;
   notify_android_progress?: boolean;
   backfill_thumb_on_download?: boolean;
+  lightweight_mode?: boolean;
 }
 
 export interface ApiAutostart {

@@ -18,6 +18,7 @@ var settingKeyAliases = map[string]string{
 	"notify_transfer_complete":   "notify.notify_transfer_complete",
 	"notify_android_progress":    "notify.notify_android_progress",
 	"backfill_thumb_on_download": "downloads.backfill_thumb_on_download",
+	"lightweight_mode":           "tray.lightweight_mode",
 }
 
 func canonicalSettingKey(k string) string {
@@ -62,6 +63,7 @@ func handleAPISettings(configPath string, opts Options) http.HandlerFunc {
 				"notify_transfer_complete":   parseBoolSetting(values["notify.notify_transfer_complete"]),
 				"notify_android_progress":    parseBoolSetting(values["notify.notify_android_progress"]),
 				"backfill_thumb_on_download": parseBoolSetting(values["downloads.backfill_thumb_on_download"]),
+				"lightweight_mode":           parseBoolSetting(values["tray.lightweight_mode"]),
 				"rawConfigText":              string(raw),
 			})
 		case http.MethodPut, http.MethodPost:
@@ -70,11 +72,12 @@ func handleAPISettings(configPath string, opts Options) http.HandlerFunc {
 				NotifyTransferComplete  *bool          `json:"notify_transfer_complete"`
 				NotifyAndroidProgress   *bool          `json:"notify_android_progress"`
 				BackfillThumbOnDownload *bool          `json:"backfill_thumb_on_download"`
+				LightweightMode         *bool          `json:"lightweight_mode"`
 			}
 			if !decodeBody(w, r, &in) {
 				return
 			}
-			updates := make(map[string]any, len(in.Values)+2)
+			updates := make(map[string]any, len(in.Values)+4)
 			for k, v := range in.Values {
 				updates[canonicalSettingKey(k)] = v
 			}
@@ -86,6 +89,9 @@ func handleAPISettings(configPath string, opts Options) http.HandlerFunc {
 			}
 			if in.BackfillThumbOnDownload != nil {
 				updates["downloads.backfill_thumb_on_download"] = *in.BackfillThumbOnDownload
+			}
+			if in.LightweightMode != nil {
+				updates["tray.lightweight_mode"] = *in.LightweightMode
 			}
 			// 走唯一写入口：写盘与内存副本同步，避免 App 按旧配置继续跑
 			mutate := func(p string) error {

@@ -172,6 +172,10 @@ export default function App() {
             'backfill_thumb_on_download' in values
               ? values.backfill_thumb_on_download === true || values.backfill_thumb_on_download === 'true'
               : prev.backfill_thumb_on_download,
+          lightweight_mode:
+            'lightweight_mode' in values
+              ? values.lightweight_mode === true || values.lightweight_mode === 'true'
+              : prev.lightweight_mode,
         };
       })
     );
@@ -346,6 +350,7 @@ export default function App() {
                     canUseShortcuts={platformCaps.shortcuts}
                     canSetDownloadsDir={platformCaps.downloadsDirConfigurable}
                     canNotifyAndroidProgress={platformCaps.androidProgressNotification}
+                    canLightweightMode={platformCaps.lightweightMode}
                     shortcuts={shortcuts}
                     onChangeShortcuts={handleChangeShortcuts}
                     onSaveSettings={handleSaveSettings}

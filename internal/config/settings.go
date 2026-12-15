@@ -45,6 +45,7 @@ var settings = map[string]setting{
 	"telegram.proxy":                       {"telegram", "proxy", kindString},
 	"notify.notify_transfer_complete":      {"notify", "notify_transfer_complete", kindBool},
 	"notify.notify_android_progress":       {"notify", "notify_android_progress", kindBool},
+	"tray.lightweight_mode":                {"tray", "lightweight_mode", kindBool},
 }
 
 // SettingInfo 描述一个可读写键给界面用。
@@ -72,6 +73,7 @@ var settingDefaults = map[string]string{
 	"telegram.proxy":                       "",
 	"notify.notify_transfer_complete":      "false",
 	"notify.notify_android_progress":       "false",
+	"tray.lightweight_mode":                "false",
 }
 
 // DefaultValue 返回一个键的缺省值。

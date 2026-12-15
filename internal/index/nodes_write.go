@@ -321,6 +321,36 @@ func (i *Index) ClearNodes(ctx context.Context) error {
 	return nil
 }
 
+const (
+	replaceNodesBatchSize      = 64
+	replaceNodesColumns        = 12
+	replaceNodesInsertPrefix   = `INSERT INTO nodes(id, parent_id, name, is_dir, path, document_id, access_hash, file_reference, size, mtime, sha256, thumb) VALUES `
+	replaceNodesRowPlaceholder = `(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+)
+
+func buildReplaceNodesSQL(rows int) string {
+	var b strings.Builder
+	b.Grow(len(replaceNodesInsertPrefix) + rows*(len(replaceNodesRowPlaceholder)+1))
+	b.WriteString(replaceNodesInsertPrefix)
+	for j := range rows {
+		if j > 0 {
+			b.WriteByte(',')
+		}
+		b.WriteString(replaceNodesRowPlaceholder)
+	}
+	return b.String()
+}
+
+func appendNodeArgs(args []any, n Node) []any {
+	isDir := 0
+	if n.IsDir {
+		isDir = 1
+	}
+	return append(args,
+		n.ID, n.ParentID, n.Name, isDir, n.Path, n.DocumentID, n.AccessHash,
+		n.FileReference, n.Size, n.Mtime, n.Sha256, n.Thumb)
+}
+
 // ReplaceAllNodes 在单个事务内清空节点表并批量写入全部节点。
 //
 // 输入：ctx；nodes 全量节点（Path 已预先计算完毕）
@@ -333,22 +363,32 @@ func (i *Index) ReplaceAllNodes(ctx context.Context, nodes []Node) error {
 		if len(nodes) == 0 {
 			return nil
 		}
-		stmt, err := tx.PrepareContext(ctx, `
-INSERT INTO nodes(id, parent_id, name, is_dir, path, document_id, access_hash, file_reference, size, mtime, sha256, thumb)
-VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
-		if err != nil {
-			return err
-		}
-		defer stmt.Close()
-		for _, n := range nodes {
-			isDir := 0
-			if n.IsDir {
-				isDir = 1
-			}
-			if _, err := stmt.ExecContext(ctx,
-				n.ID, n.ParentID, n.Name, isDir, n.Path, n.DocumentID, n.AccessHash,
-				n.FileReference, n.Size, n.Mtime, n.Sha256, n.Thumb); err != nil {
+		batchCap := min(len(nodes), replaceNodesBatchSize)
+		args := make([]any, 0, batchCap*replaceNodesColumns)
+
+		var fullStmt *sql.Stmt
+		if len(nodes) >= replaceNodesBatchSize {
+			var err error
+			fullStmt, err = tx.PrepareContext(ctx, buildReplaceNodesSQL(replaceNodesBatchSize))
+			if err != nil {
 				return err
+			}
+			defer fullStmt.Close()
+		}
+
+		for chunk := range slices.Chunk(nodes, replaceNodesBatchSize) {
+			args = args[:0]
+			for _, n := range chunk {
+				args = appendNodeArgs(args, n)
+			}
+			if len(chunk) == replaceNodesBatchSize {
+				if _, err := fullStmt.ExecContext(ctx, args...); err != nil {
+					return err
+				}
+			} else {
+				if _, err := tx.ExecContext(ctx, buildReplaceNodesSQL(len(chunk)), args...); err != nil {
+					return err
+				}
 			}
 		}
 		return nil

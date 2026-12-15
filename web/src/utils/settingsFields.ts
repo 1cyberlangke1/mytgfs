@@ -54,6 +54,8 @@ export const PANEL_HIDDEN = new Set([
   'backfill_thumb_on_download',
   'downloads.backfill_thumb_on_download',
   'thumb.backfill_thumb_on_download',
+  'lightweight_mode',
+  'tray.lightweight_mode',
 ]);
 
 // sectionOf 取 "mount.sync_seconds" 的 "mount"。
