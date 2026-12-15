@@ -48,6 +48,15 @@ const (
 // 网络快时少写盘、慢时不丢太多进度。用 var 便于同包测试注入短间隔。
 var resumeSaveInterval = 2 * time.Second
 
+// uploadPartPool 复用 512 KiB 分片缓冲，避免每次文件上传为所有并发 worker
+// 重新分配并丢弃数 MiB 堆内存。
+var uploadPartPool = sync.Pool{
+	New: func() any {
+		buf := make([]byte, uploadMaxPartSize)
+		return &buf
+	},
+}
+
 // resumeSaveKey 唯一定位一笔正在落盘的断点（断点键 + 临时文件号）。
 type resumeSaveKey struct {
 	key    string
@@ -271,7 +280,17 @@ func (s *Store) sendParts(ctx context.Context, r io.ReaderAt, size int64, resume
 	workers := min(total, s.workers())
 	for range workers {
 		wg.Go(func() {
-			buf := make([]byte, partSize)
+			var buf []byte
+			if partSize <= uploadMaxPartSize {
+				bp := uploadPartPool.Get().(*[]byte)
+				buf = (*bp)[:partSize]
+				defer func() {
+					*bp = (*bp)[:cap(*bp)]
+					uploadPartPool.Put(bp)
+				}()
+			} else {
+				buf = make([]byte, partSize)
+			}
 			for idx := range jobs {
 				off := int64(idx) * int64(partSize)
 				n := partSize

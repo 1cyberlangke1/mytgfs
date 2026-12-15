@@ -116,24 +116,13 @@ func (q *Queue) claim(ctx context.Context) (Job, bool, error) {
 
 	job := Job{ID: candID, Volume: candVol, Kind: candKind}
 	if err := q.db.QueryRowContext(ctx,
-		`SELECT name, payload, attempt FROM jobs WHERE id = ? AND state = ?`,
-		job.ID, stateQueued).Scan(&job.Name, &job.Payload, &job.Attempt); err != nil {
+		`UPDATE jobs SET state = ?, attempt = attempt + 1, updated_at = ? WHERE id = ? AND state = ? RETURNING name, payload, attempt`,
+		stateRunning, nowUnix(), job.ID, stateQueued).Scan(&job.Name, &job.Payload, &job.Attempt); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return Job{}, false, nil
 		}
 		return Job{}, false, err
 	}
-
-	res, err := q.db.ExecContext(ctx,
-		`UPDATE jobs SET state = ?, attempt = attempt + 1, updated_at = ? WHERE id = ? AND state = ?`,
-		stateRunning, nowUnix(), job.ID, stateQueued)
-	if err != nil {
-		return Job{}, false, err
-	}
-	if n, _ := res.RowsAffected(); n == 0 {
-		return Job{}, false, nil
-	}
-	job.Attempt++
 	return job, true, nil
 }
 

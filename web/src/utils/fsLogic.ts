@@ -173,29 +173,36 @@ export function computeDirectoryStats(
  *       父子环只按断环边计一次，不死循环；单遍建表 + 后序传播，整体线性。
  */
 export function computeDirectorySizes(allFiles: FileItem[], vol?: string): Map<string, number> {
-  const byId = new Map<string, FileItem>();
+  const dirsById = new Map<string, FileItem>();
+  const subtree = new Map<string, number>();
   for (const item of allFiles) {
     if (vol !== undefined && item.volumeId !== vol) continue;
-    byId.set(item.id, item);
-  }
-
-  const children = new Map<string, FileItem[]>();
-  const roots: FileItem[] = [];
-  for (const item of byId.values()) {
-    const parent = item.parentId ? byId.get(item.parentId) : undefined;
-    if (parent && parent.volumeId === item.volumeId) {
-      const list = children.get(parent.id);
-      if (list) list.push(item);
-      else children.set(parent.id, [item]);
-    } else {
-      roots.push(item);
+    if (item.isDir) {
+      dirsById.set(item.id, item);
+      subtree.set(item.id, 0);
     }
   }
+  if (dirsById.size === 0) return subtree;
 
-  // subtree 先存自身字节（文件为 size、目录为 0），后序传播时累加到目录父级；
-  // 父级不是目录时不上传，与 computeDirectoryStats 只沿目录下钻的语义一致。
-  const subtree = new Map<string, number>();
-  for (const item of byId.values()) subtree.set(item.id, item.isDir ? 0 : item.size);
+  // Build directory-only adjacency list and accumulate direct leaf file sizes into parent directories.
+  const dirChildren = new Map<string, FileItem[]>();
+  const roots: FileItem[] = [];
+  for (const item of allFiles) {
+    if (vol !== undefined && item.volumeId !== vol) continue;
+    const parent = item.parentId ? dirsById.get(item.parentId) : undefined;
+    const sameVolParent = parent && parent.volumeId === item.volumeId ? parent : undefined;
+    if (item.isDir) {
+      if (sameVolParent) {
+        const list = dirChildren.get(sameVolParent.id);
+        if (list) list.push(item);
+        else dirChildren.set(sameVolParent.id, [item]);
+      } else {
+        roots.push(item);
+      }
+    } else if (sameVolParent) {
+      subtree.set(sameVolParent.id, (subtree.get(sameVolParent.id) ?? 0) + item.size);
+    }
+  }
 
   const VISITING = 1;
   const DONE = 2;
@@ -208,8 +215,8 @@ export function computeDirectorySizes(allFiles: FileItem[], vol?: string): Map<s
     state.set(start.id, VISITING);
     while (stack.length > 0) {
       const frame = stack[stack.length - 1]!;
-      const kids = children.get(frame.item.id) ?? [];
-      if (frame.index < kids.length) {
+      const kids = dirChildren.get(frame.item.id);
+      if (kids && frame.index < kids.length) {
         const child = kids[frame.index++]!;
         const s = state.get(child.id) ?? 0;
         if (s === DONE) continue;
@@ -230,26 +237,20 @@ export function computeDirectorySizes(allFiles: FileItem[], vol?: string): Map<s
   for (const root of roots) {
     if ((state.get(root.id) ?? 0) !== DONE) visit(root);
   }
-  // 环上节点没有根入口：逐个补访未完成节点，断环边保证终止。
-  for (const item of byId.values()) {
-    if ((state.get(item.id) ?? 0) !== DONE) visit(item);
+  for (const dir of dirsById.values()) {
+    if ((state.get(dir.id) ?? 0) !== DONE) visit(dir);
   }
 
-  // order 是后序（子先父后）：逐个把已汇总的子树字节加到目录父级即可。
   for (let i = 0; i < order.length; i += 1) {
-    const item = order[i]!;
-    if (broken.has(item.id)) continue;
-    const parent = item.parentId ? byId.get(item.parentId) : undefined;
-    if (parent && parent.isDir && parent.volumeId === item.volumeId) {
-      subtree.set(parent.id, (subtree.get(parent.id) ?? 0) + (subtree.get(item.id) ?? 0));
+    const dir = order[i]!;
+    if (broken.has(dir.id)) continue;
+    const parent = dir.parentId ? dirsById.get(dir.parentId) : undefined;
+    if (parent && parent.volumeId === dir.volumeId) {
+      subtree.set(parent.id, (subtree.get(parent.id) ?? 0) + (subtree.get(dir.id) ?? 0));
     }
   }
 
-  const out = new Map<string, number>();
-  for (const item of byId.values()) {
-    if (item.isDir) out.set(item.id, subtree.get(item.id) ?? 0);
-  }
-  return out;
+  return subtree;
 }
 
 /**
@@ -261,38 +262,63 @@ export function computeDirectorySizes(allFiles: FileItem[], vol?: string): Map<s
  *       条目走与 getItemFullPath 相同的断环直算，环外节点仍可复用记忆。
  */
 export function buildPathById(allFiles: FileItem[]): Map<string, string> {
-  const byId = new Map<string, FileItem>();
-  for (const item of allFiles) byId.set(item.id, item);
+  const dirsById = new Map<string, FileItem>();
+  for (const item of allFiles) {
+    if (item.isDir) dirsById.set(item.id, item);
+  }
 
   const keyOf = (item: FileItem): string => `${item.volumeId}\u0000${item.id}`;
   const dirPathMemo = new Map<string, string>();
   const tainted = new Set<string>();
   const result = new Map<string, string>();
 
-  // 与 getItemFullPath 相同的祖先链直算：仅同卷目录参与，visited 断环。
+  // Direct ancestor walk identical to getItemFullPath: same-volume dirs only, visited breaks cycles.
   const directPath = (item: FileItem): string => {
-    const crumbs: FileItem[] = [];
+    const names: string[] = [];
     let cursor: string | null = item.parentId;
     const visited = new Set<string>();
     while (cursor && !visited.has(cursor)) {
       visited.add(cursor);
-      const folder = byId.get(cursor);
-      if (!folder || !folder.isDir || folder.volumeId !== item.volumeId) break;
-      crumbs.unshift(folder);
+      const folder = dirsById.get(cursor);
+      if (!folder || folder.volumeId !== item.volumeId) break;
+      names.push(folder.name);
       cursor = folder.parentId;
     }
-    const prefix = crumbs.map((c) => c.name).join('/');
-    return prefix ? `/${prefix}/${item.name}` : `/${item.name}`;
+    if (names.length === 0) return `/${item.name}`;
+    names.reverse();
+    return `/${names.join('/')}/${item.name}`;
   };
 
   for (const item of allFiles) {
-    const key = keyOf(item);
+    if (!item.parentId) {
+      const path = `/${item.name}`;
+      if (item.isDir) dirPathMemo.set(keyOf(item), path);
+      result.set(item.id, path);
+      continue;
+    }
+
     if (item.isDir) {
-      const memo = dirPathMemo.get(key);
+      const memo = dirPathMemo.get(keyOf(item));
       if (memo !== undefined) {
         result.set(item.id, memo);
         continue;
       }
+    }
+
+    // Fast path: parent directory is already memoized (avoids allocating up[] and visited Set).
+    const directParent = dirsById.get(item.parentId);
+    if (!directParent || directParent.volumeId !== item.volumeId) {
+      const path = `/${item.name}`;
+      if (item.isDir) dirPathMemo.set(keyOf(item), path);
+      result.set(item.id, path);
+      continue;
+    }
+    const parentMemo = dirPathMemo.get(keyOf(directParent));
+    if (parentMemo !== undefined) {
+      const path = `${parentMemo}/${item.name}`;
+      if (item.isDir) dirPathMemo.set(keyOf(item), path);
+      result.set(item.id, path);
+      continue;
     }
 
     const up: FileItem[] = [];
@@ -306,8 +332,8 @@ export function buildPathById(allFiles: FileItem[]): Map<string, string> {
         break;
       }
       visited.add(cursor);
-      const anc = byId.get(cursor);
-      if (!anc || !anc.isDir || anc.volumeId !== item.volumeId) break;
+      const anc = dirsById.get(cursor);
+      if (!anc || anc.volumeId !== item.volumeId) break;
       const ancKey = keyOf(anc);
       if (tainted.has(ancKey)) {
         hitCycle = true;
@@ -325,7 +351,7 @@ export function buildPathById(allFiles: FileItem[]): Map<string, string> {
     let path: string;
     if (hitCycle) {
       path = directPath(item);
-      if (item.isDir) tainted.add(key);
+      if (item.isDir) tainted.add(keyOf(item));
       for (const anc of up) tainted.add(keyOf(anc));
     } else {
       let prefix = base;
@@ -335,7 +361,7 @@ export function buildPathById(allFiles: FileItem[]): Map<string, string> {
         dirPathMemo.set(keyOf(anc), prefix);
       }
       path = prefix ? `${prefix}/${item.name}` : `/${item.name}`;
-      if (item.isDir) dirPathMemo.set(key, path);
+      if (item.isDir) dirPathMemo.set(keyOf(item), path);
     }
     result.set(item.id, path);
   }
@@ -343,17 +369,30 @@ export function buildPathById(allFiles: FileItem[]): Map<string, string> {
 }
 
 /**
- * Returns all descendant IDs (including the target IDs themselves) for recursive deletion.
+ * Returns all descendant IDs (including the target IDs themselves) for recursive deletion in O(N) time.
  */
 export function collectRecursiveDeleteIds(allFiles: FileItem[], targetIds: string[]): Set<string> {
   const toDelete = new Set<string>(targetIds);
-  let added = true;
-  while (added) {
-    added = false;
-    for (const item of allFiles) {
-      if (item.parentId && toDelete.has(item.parentId) && !toDelete.has(item.id)) {
-        toDelete.add(item.id);
-        added = true;
+  if (toDelete.size === 0 || allFiles.length === 0) return toDelete;
+
+  const childrenByParent = new Map<string, string[]>();
+  for (const item of allFiles) {
+    if (!item.parentId) continue;
+    const list = childrenByParent.get(item.parentId);
+    if (list) list.push(item.id);
+    else childrenByParent.set(item.parentId, [item.id]);
+  }
+
+  const stack = Array.from(toDelete);
+  while (stack.length > 0) {
+    const id = stack.pop()!;
+    const children = childrenByParent.get(id);
+    if (!children) continue;
+    for (let i = 0; i < children.length; i += 1) {
+      const childId = children[i]!;
+      if (!toDelete.has(childId)) {
+        toDelete.add(childId);
+        stack.push(childId);
       }
     }
   }
@@ -442,11 +481,11 @@ export function searchFilesRecursively(
     return allFiles.filter((f) => f.volumeId === volumeId && f.parentId === startParentId);
   }
 
-  const volumeFiles = allFiles.filter((f) => f.volumeId === volumeId);
   if (startParentId === null) {
-    return volumeFiles.filter((f) => f.name.toLowerCase().includes(trimmed));
+    return allFiles.filter((f) => f.volumeId === volumeId && f.name.toLowerCase().includes(trimmed));
   }
 
+  const volumeFiles = allFiles.filter((f) => f.volumeId === volumeId);
   const descendantIds = collectRecursiveDeleteIds(volumeFiles, [startParentId]);
   descendantIds.delete(startParentId);
   return volumeFiles.filter(
@@ -455,7 +494,7 @@ export function searchFilesRecursively(
 }
 
 /**
- * Builds the breadcrumb trail from root to the given folder ID.
+ * Builds the breadcrumb trail from root to the given folder ID in O(N) time.
  */
 export function buildBreadcrumbs(
   allFiles: FileItem[],
@@ -478,9 +517,10 @@ export function buildBreadcrumbs(
     visited.add(cursor);
     const folder = byId.get(cursor);
     if (!folder) break;
-    trail.unshift(folder);
+    trail.push(folder);
     cursor = folder.parentId;
   }
+  trail.reverse();
   return trail;
 }
 

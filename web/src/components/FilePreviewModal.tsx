@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { Download, Folder, HardDrive, ImageIcon, Maximize2, Minimize2, Music, X } from 'lucide-react';
 import { motion } from 'motion/react';
 import type { FileItem, Locale } from '../types';
@@ -80,9 +80,10 @@ export const FilePreviewModal: React.FC<FilePreviewModalProps> = (p) => {
     };
   }, [file?.id]);
 
+  const fullPath = useMemo(() => (file ? getItemFullPath(allFiles, file) : ''), [allFiles, file]);
+
   if (!file) return null;
 
-  const fullPath = getItemFullPath(allFiles, file);
   // 真实媒体流地址：服务端 /api/file 支持 Range，可直接喂给 video/audio/iframe
   const streamUrl = streamOverride ?? fileURL(file.volumeId, fullPath, true);
   // 缩略图只在读远端文件时有意义：本地下载预览直接用 streamOverride

@@ -22,6 +22,9 @@ vi.mock('../api', () => ({
   fetchProgress: vi.fn(),
   getState: vi.fn(),
   getSettings: vi.fn(),
+  isAbortError: (err: unknown) =>
+    (err instanceof DOMException && err.name === 'AbortError') ||
+    (err instanceof Error && err.name === 'AbortError'),
   listFiles: vi.fn(),
 }));
 
@@ -312,5 +315,145 @@ describe('usePanelData 启动去重与隐藏补拉', () => {
     expect(fetchProgress).toHaveBeenCalledTimes(2);
     expect(view.result.current.serverQueue).toBe(queueBefore);
     expect(view.result.current.serverTransfers).toBe(transfersBefore);
+  });
+
+  it('aborts older reloadFiles request and ignores stale response on overlapping refresh', async () => {
+    const view = mountPanel(reloadDownloads);
+    await flush();
+
+    const signals: Array<AbortSignal | undefined> = [];
+    let resolveSlow!: (v: unknown) => void;
+    let resolveFast!: (v: unknown) => void;
+    const slowReq = new Promise((r) => {
+      resolveSlow = r;
+    });
+    const fastReq = new Promise((r) => {
+      resolveFast = r;
+    });
+
+    (listFiles as Mock)
+      .mockImplementationOnce((_vol: string, _all?: boolean, _dir?: string, signal?: AbortSignal) => {
+        signals.push(signal);
+        return slowReq;
+      })
+      .mockImplementationOnce((_vol: string, _all?: boolean, _dir?: string, signal?: AbortSignal) => {
+        signals.push(signal);
+        return fastReq;
+      });
+
+    let p1!: Promise<void>;
+    let p2!: Promise<void>;
+    await act(async () => {
+      p1 = view.result.current.reloadFiles(['v1']);
+      p2 = view.result.current.reloadFiles(['v1']);
+    });
+
+    expect(signals[0]).toBeInstanceOf(AbortSignal);
+    expect(signals[0]?.aborted).toBe(true);
+    expect(signals[1]?.aborted).toBe(false);
+
+    await act(async () => {
+      resolveFast([
+        { id: 'new-1', volumeId: 'v1', parentId: null, name: 'fresh.txt', isDir: false, size: 10, updatedAt: '', category: 'document', path: '/fresh.txt' },
+      ]);
+      await p2;
+    });
+    expect(view.result.current.files.map((f) => f.id)).toEqual(['new-1']);
+
+    await act(async () => {
+      resolveSlow([
+        { id: 'old-1', volumeId: 'v1', parentId: null, name: 'stale.txt', isDir: false, size: 5, updatedAt: '', category: 'document', path: '/stale.txt' },
+      ]);
+      await p1;
+    });
+    expect(view.result.current.files.map((f) => f.id)).toEqual(['new-1']);
+  });
+
+  it('aborts older reloadState request and ignores stale response on overlapping refresh', async () => {
+    const view = mountPanel(reloadDownloads);
+    await flush();
+
+    const signals: Array<AbortSignal | undefined> = [];
+    let resolveSlow!: (v: unknown) => void;
+    let resolveFast!: (v: unknown) => void;
+    const slowReq = new Promise((r) => {
+      resolveSlow = r;
+    });
+    const fastReq = new Promise((r) => {
+      resolveFast = r;
+    });
+
+    (getState as Mock)
+      .mockImplementationOnce((signal?: AbortSignal) => {
+        signals.push(signal);
+        return slowReq;
+      })
+      .mockImplementationOnce((signal?: AbortSignal) => {
+        signals.push(signal);
+        return fastReq;
+      });
+
+    let p1!: Promise<string[] | null>;
+    let p2!: Promise<string[] | null>;
+    await act(async () => {
+      p1 = view.result.current.reloadState();
+      p2 = view.result.current.reloadState();
+    });
+
+    expect(signals[0]).toBeInstanceOf(AbortSignal);
+    expect(signals[0]?.aborted).toBe(true);
+    expect(signals[1]?.aborted).toBe(false);
+
+    await act(async () => {
+      resolveFast({ volumes: [{ name: 'v2', title: 'New', entries: 0, used: 0 }], status: { state_code: 'connected' } });
+      await p2;
+    });
+    expect(view.result.current.volumes.map((v) => v.id)).toEqual(['v2']);
+
+    await act(async () => {
+      resolveSlow({ volumes: [{ name: 'v1', title: 'Old', entries: 0, used: 0 }], status: { state_code: 'connected' } });
+      await p1;
+    });
+    expect(view.result.current.volumes.map((v) => v.id)).toEqual(['v2']);
+  });
+
+  it('aborts in-flight requests on unmount without reporting abort errors', async () => {
+    const setProblem = vi.fn();
+    let capturedSignal: AbortSignal | undefined;
+    let rejectReq!: (e: unknown) => void;
+
+    const view = renderHook(() =>
+      usePanelData({
+        tRef: { current: translations },
+        localeRef: { current: 'zh-CN' },
+        setProblem,
+        clearProblem: vi.fn(),
+        reloadDownloads,
+      })
+    );
+    await flush();
+
+    (listFiles as Mock).mockImplementationOnce((_vol: string, _all?: boolean, _dir?: string, signal?: AbortSignal) => {
+      capturedSignal = signal;
+      return new Promise((_r, rej) => {
+        rejectReq = rej;
+      });
+    });
+
+    let p!: Promise<void>;
+    await act(async () => {
+      p = view.result.current.reloadFiles(['v1']);
+    });
+
+    view.unmount();
+    expect(capturedSignal).toBeInstanceOf(AbortSignal);
+    expect(capturedSignal?.aborted).toBe(true);
+
+    const abortErr = new DOMException('Aborted', 'AbortError');
+    await act(async () => {
+      rejectReq(abortErr);
+      await p;
+    });
+    expect(setProblem).not.toHaveBeenCalled();
   });
 });

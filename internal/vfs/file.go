@@ -10,7 +10,6 @@ import (
 	"context"
 	"encoding/hex"
 	"errors"
-	"fmt"
 	"hash"
 	"io"
 	"io/fs"
@@ -74,12 +73,14 @@ func (f *file) MarkStream() { f.stream = true }
 func (f *file) BypassCache() { f.bypassCache = true }
 
 // blockSize 返回当前句柄的单块读取字节数。
+// 仅对需要缓存的媒体流预览（stream && !bypassCache）封顶 2 MiB；
+// 顺序下载同时带 BypassCache 时保持完整块大小，避免多倍 RPC 往返。
 func (f *file) blockSize() int64 {
 	size := f.d.chunk.Load()
 	if size <= 0 {
 		size = 1 << 20
 	}
-	if f.stream && size > streamBlockMaxBytes {
+	if f.stream && !f.bypassCache && size > streamBlockMaxBytes {
 		return streamBlockMaxBytes
 	}
 	return size
@@ -380,7 +381,7 @@ func (f *file) blockAt(off int64) ([]byte, int64, error) {
 		}
 		return data, base, nil
 	}
-	sfKey := fmt.Sprintf("%d:%d:%d:%d:%d", key.scope, key.id, key.offset, key.index, key.length)
+	sfKey := formatBlockSFKey(key)
 	ch := f.d.blockSF.DoChan(sfKey, func() (any, error) {
 		if data, ok := f.d.readCache().Get(key); ok && off < base+int64(len(data)) {
 			return data, nil

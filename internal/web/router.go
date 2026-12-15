@@ -16,10 +16,11 @@ import (
 	"mytgfs/internal/push"
 )
 
-// router 持有真实的 mux，并统一给写请求加推送。
+// router 持有真实的 mux，并统一给写请求加推送、给 JSON API 加 gzip 压缩。
 type router struct {
-	mux    *http.ServeMux
-	events push.Events
+	mux     *http.ServeMux
+	gzipMux http.Handler
+	events  push.Events
 	// closers 是随 handler 一起释放的后台资源（如下载任务）。
 	closers []func()
 }
@@ -30,7 +31,8 @@ type router struct {
 // 输出：*router
 // 预期：所有 /api/* 路由先于 "/" 注册，前端路由不会吞掉接口
 func newRouter(events push.Events) *router {
-	return &router{mux: http.NewServeMux(), events: events}
+	mux := http.NewServeMux()
+	return &router{mux: mux, gzipMux: withGzipJSON(mux), events: events}
 }
 
 // route 注册一个处理器。
@@ -73,7 +75,7 @@ func (rt *router) Close() {
 
 // ServeHTTP 让 router 直接当 http.Handler 用。
 func (rt *router) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	rt.mux.ServeHTTP(w, r)
+	rt.gzipMux.ServeHTTP(w, r)
 }
 
 // withWritePush 给单个处理器包上「写操作成功即推送」。

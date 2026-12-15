@@ -25,48 +25,77 @@ type rowQuerier interface {
 //   - 覆盖同名旧子树与写入新节点在单个事务内原子完成
 //   - 父节点不存在时推导失败并报错，防止写出无根路径
 func (i *Index) PutNode(ctx context.Context, n Node) error {
+	return i.tx(ctx, func(tx *sql.Tx) error {
+		return putNodeTx(ctx, tx, n)
+	})
+}
+
+// CommitUploadedNode 在单个事务内原子完成旧节点删除、新节点写入与 pending_done 清理。
+//
+// 输入：oldID 需删除的旧节点消息号（<=0 或等于 n.ID 时跳过）；n 新节点；
+// pendingDonePath 需清理的 pending_done 路径（空串时跳过）
+// 输出：error（任一步失败整笔回滚）
+// 预期：把原本 3 次独立 WAL 提交合并为 1 次提交，降低写放大并保证崩溃一致性
+func (i *Index) CommitUploadedNode(ctx context.Context, oldID int, n Node, pendingDonePath string) error {
+	return i.tx(ctx, func(tx *sql.Tx) error {
+		if oldID > 0 && oldID != n.ID {
+			if _, err := tx.ExecContext(ctx, `DELETE FROM nodes WHERE id = ?`, oldID); err != nil {
+				return err
+			}
+		}
+		if err := putNodeTx(ctx, tx, n); err != nil {
+			return err
+		}
+		if pendingDonePath != "" {
+			if _, err := tx.ExecContext(ctx, `DELETE FROM pending_done WHERE path = ?`, pendingDonePath); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+}
+
+func putNodeTx(ctx context.Context, tx *sql.Tx, n Node) error {
 	isDir := 0
 	if n.IsDir {
 		isDir = 1
 	}
-	return i.tx(ctx, func(tx *sql.Tx) error {
-		p := n.Path
-		if p == "" {
-			var err error
-			p, err = derivePathFrom(ctx, tx, n.ParentID, n.Name)
-			if err != nil {
-				return err
-			}
-		}
-		// INSERT OR REPLACE 命中 (parent_id,name) 唯一索引时会静默删掉旧行：
-		// 旧行若是目录，它的子节点会全部变成孤儿（parent_id 指向已消失的节点）。
-		// 先把同名旧子树整棵删掉，行为与文件系统的「覆盖」一致
-		var oldID int
-		err := tx.QueryRowContext(ctx,
-			`SELECT id FROM nodes WHERE parent_id = ? AND name = ? AND id <> ? LIMIT 1`,
-			n.ParentID, n.Name, n.ID).Scan(&oldID)
-		switch {
-		case err == nil:
-			ids, serr := subtreeIDsFrom(ctx, tx, oldID)
-			if serr != nil {
-				return serr
-			}
-			if len(ids) > 0 {
-				if derr := deleteIDsTx(ctx, tx, ids); derr != nil {
-					return derr
-				}
-			}
-		case errors.Is(err, sql.ErrNoRows):
-		default:
+	p := n.Path
+	if p == "" {
+		var err error
+		p, err = derivePathFrom(ctx, tx, n.ParentID, n.Name)
+		if err != nil {
 			return err
 		}
-		_, err = tx.ExecContext(ctx, `
+	}
+	// INSERT OR REPLACE 命中 (parent_id,name) 唯一索引时会静默删掉旧行：
+	// 旧行若是目录，它的子节点会全部变成孤儿（parent_id 指向已消失的节点）。
+	// 先把同名旧子树整棵删掉，行为与文件系统的「覆盖」一致
+	var oldID int
+	err := tx.QueryRowContext(ctx,
+		`SELECT id FROM nodes WHERE parent_id = ? AND name = ? AND id <> ? LIMIT 1`,
+		n.ParentID, n.Name, n.ID).Scan(&oldID)
+	switch {
+	case err == nil:
+		ids, serr := subtreeIDsFrom(ctx, tx, oldID)
+		if serr != nil {
+			return serr
+		}
+		if len(ids) > 0 {
+			if derr := deleteIDsTx(ctx, tx, ids); derr != nil {
+				return derr
+			}
+		}
+	case errors.Is(err, sql.ErrNoRows):
+	default:
+		return err
+	}
+	_, err = tx.ExecContext(ctx, `
 INSERT OR REPLACE INTO nodes(id, parent_id, name, is_dir, path, document_id, access_hash, file_reference, size, mtime, sha256, thumb)
 VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-			n.ID, n.ParentID, n.Name, isDir, p, n.DocumentID, n.AccessHash,
-			n.FileReference, n.Size, n.Mtime, n.Sha256, n.Thumb)
-		return err
-	})
+		n.ID, n.ParentID, n.Name, isDir, p, n.DocumentID, n.AccessHash,
+		n.FileReference, n.Size, n.Mtime, n.Sha256, n.Thumb)
+	return err
 }
 
 // derivePath 由父目录与名字推出完整路径。

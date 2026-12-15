@@ -19,6 +19,12 @@ class ApiError extends Error {
   }
 }
 
+export function isAbortError(err: unknown): boolean {
+  if (err instanceof DOMException && err.name === 'AbortError') return true;
+  if (err instanceof ApiError && err.status === 0 && err.message === 'aborted') return true;
+  return err instanceof Error && err.name === 'AbortError';
+}
+
 export interface ApiPathFailure {
   path: string;
   error: string;
@@ -233,11 +239,14 @@ export interface ApiIdentity {
 }
 
 // ---- 状态与同步 ----
-export const getState = () => request<ApiState>('/api/state');
+export const getState = (signal?: AbortSignal) => request<ApiState>('/api/state', signal ? { signal } : undefined);
 // fetchProgress 请求轻量进度接口；遇到 404 时平滑回落 getState() 兼容旧后端。
-export async function fetchProgress(): Promise<ApiProgress> {
+export async function fetchProgress(signal?: AbortSignal): Promise<ApiProgress> {
   try {
-    const res = await request<ApiProgress & { status?: ApiState['status']; tasks?: ApiDownloadTask[] }>('/api/progress');
+    const res = await request<ApiProgress & { status?: ApiState['status']; tasks?: ApiDownloadTask[] }>(
+      '/api/progress',
+      signal ? { signal } : undefined
+    );
     return {
       state_code: res.state_code ?? res.status?.state_code,
       transfers: res.transfers ?? res.status?.transfers ?? [],
@@ -246,7 +255,7 @@ export async function fetchProgress(): Promise<ApiProgress> {
     };
   } catch (err) {
     if (err instanceof ApiError && err.status === 404) {
-      const st = await getState();
+      const st = await getState(signal);
       return {
         state_code: st.status?.state_code,
         transfers: st.status?.transfers ?? [],
@@ -260,11 +269,11 @@ export const rebuildVolume = (volume: string, signal?: AbortSignal) =>
   request<{ files: number }>(`/api/rebuild?vol=${encodeURIComponent(volume)}`, { method: 'POST', signal });
 
 // ---- 文件 ----
-export async function listFiles(volume: string, all = false, dir = '/'): Promise<ApiFile[]> {
+export async function listFiles(volume: string, all = false, dir = '/', signal?: AbortSignal): Promise<ApiFile[]> {
   const q = new URLSearchParams({ vol: volume });
   if (all) q.set('all', '1');
   else q.set('dir', dir);
-  const res = await request<{ files: ApiFile[] }>(`/api/files?${q.toString()}`);
+  const res = await request<{ files: ApiFile[] }>(`/api/files?${q.toString()}`, signal ? { signal } : undefined);
   return res.files ?? [];
 }
 export const mkdir = (volume: string, dir: string, name: string) =>
@@ -521,7 +530,8 @@ export const removeDownload = (name: string) =>
 export const openDownloads = () => request<{ opened: boolean }>('/api/downloads/open', { method: 'POST' });
 
 // ---- 设置与自启 ----
-export const getSettings = () => request<ApiSettings>('/api/settings');
+export const getSettings = (signal?: AbortSignal) =>
+  request<ApiSettings>('/api/settings', signal ? { signal } : undefined);
 export const saveSettings = (values: Record<string, string | boolean>) =>
   request<{ saved: boolean }>('/api/settings', json('PUT', { values }));
 export const getAutostart = () => request<ApiAutostart>('/api/autostart');

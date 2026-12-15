@@ -269,6 +269,7 @@ function loadImageElement(url: string): Promise<HTMLImageElement> {
     const img = new Image();
     const timer = setTimeout(() => {
       cleanup();
+      img.src = '';
       reject(new Error('timeout'));
     }, THUMB_TIMEOUT_MS);
     const cleanup = () => {

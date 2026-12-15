@@ -51,6 +51,9 @@ export async function makeVideoPoster(file: File, maxSide = 320): Promise<Blob |
   } catch {
     return null;
   } finally {
+    video.onloadedmetadata = null;
+    video.onerror = null;
+    video.onseeked = null;
     URL.revokeObjectURL(url);
     video.removeAttribute('src');
     video.load();

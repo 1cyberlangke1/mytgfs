@@ -24,6 +24,7 @@ func TestDSNForPragmas(t *testing.T) {
 		"_pragma=synchronous(NORMAL)",
 		"_pragma=cache_size(-2000)",
 		"_pragma=wal_autocheckpoint(500)",
+		"_txlock=immediate",
 	} {
 		if !strings.Contains(dsn, want) {
 			t.Fatalf("dsnFor 缺少 %q: %s", want, dsn)

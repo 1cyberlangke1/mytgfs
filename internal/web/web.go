@@ -121,6 +121,17 @@ func ServeWith(ctx context.Context, addr, configPath string, opts Options) error
 	return ServeListener(ctx, ln, configPath, opts)
 }
 
+// newHTTPServer 构造面板使用的 HTTP 服务器，统一超时与请求头上限。
+func newHTTPServer(ctx context.Context, h http.Handler) *http.Server {
+	return &http.Server{
+		Handler:           h,
+		ReadHeaderTimeout: 10 * time.Second,
+		IdleTimeout:       60 * time.Second,
+		MaxHeaderBytes:    1 << 20,
+		BaseContext:       func(net.Listener) context.Context { return ctx },
+	}
+}
+
 // ServeListener 在已绑定的监听器上提供面板服务。
 //
 // 输入：ctx；ln 已 Listen 的套接字；configPath；opts 面板能力
@@ -131,11 +142,7 @@ func ServeListener(ctx context.Context, ln net.Listener, configPath string, opts
 	rt := newMux(configPath, opts, false)
 	defer rt.Close()
 	cop := http.NewCrossOriginProtection()
-	srv := &http.Server{
-		Handler:           cop.Handler(wrapE2E(rt)),
-		ReadHeaderTimeout: 10 * time.Second,
-		BaseContext:       func(net.Listener) context.Context { return ctx },
-	}
+	srv := newHTTPServer(ctx, cop.Handler(wrapE2E(rt)))
 	context.AfterFunc(ctx, func() {
 		shutCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
@@ -173,9 +180,10 @@ func newMux(configPath string, opts Options, embedded bool) *router {
 	rt.route("/api/file", handleAPIFile(api))
 	rt.route("/api/file/window", handleAPIFileWindow(api))
 	rt.route("/api/file/size", handleAPIFileSize(api))
+	cfgCache := newConfigCache(configPath)
 	dl := newDownloadStore(func() string {
-		// 下载目录每次现取：面板改 downloads.dir 立即生效，不需要重启
-		cur, err := config.Load(configPath)
+		// 下载目录按 config.toml 状态缓存：稳态仅 stat，改 downloads.dir 立即生效无需重启
+		cur, err := cfgCache.Load()
 		if err == nil && cur.Downloads.Dir != "" {
 			return resolveDownloadsDir(configPath, cur.Downloads.Dir)
 		}
@@ -190,7 +198,7 @@ func newMux(configPath string, opts Options, embedded bool) *router {
 		dl.thumbs = api.thumbs
 	}
 	dl.backfillEnabled = func() bool {
-		cur, err := config.Load(configPath)
+		cur, err := cfgCache.Load()
 		if err != nil {
 			return true
 		}
@@ -216,7 +224,13 @@ func newMux(configPath string, opts Options, embedded bool) *router {
 	rt.route("/api/login/user/start", handleAPIUserStart(opts))
 	rt.route("/api/login/user/code", handleAPIUserFinish(opts))
 	rt.route("/api/identity", handleAPIIdentity(opts))
-	rt.route("/api/settings", handleAPISettings(configPath, opts))
+	settingsHandler := handleAPISettings(configPath, opts)
+	rt.routeFunc("/api/settings", func(w http.ResponseWriter, r *http.Request) {
+		settingsHandler(w, r)
+		if r.Method == http.MethodPut || r.Method == http.MethodPost {
+			cfgCache.Invalidate()
+		}
+	})
 	rt.route("/api/autostart", handleAPIAutostart(opts))
 	rt.route("/api/sync", handleAPISync(opts))
 	rt.route("/api/queue", handleAPIQueue(opts))

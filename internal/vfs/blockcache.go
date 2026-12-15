@@ -9,6 +9,7 @@ package vfs
 
 import (
 	"container/list"
+	"strconv"
 	"sync"
 	"time"
 )
@@ -33,6 +34,21 @@ type blockKey struct {
 	offset int64
 	index  int64
 	length int
+}
+
+// formatBlockSFKey 使用栈缓冲拼接单飞键，消除读热路径上 fmt.Sprintf 的装箱分配。
+func formatBlockSFKey(key blockKey) string {
+	var buf [128]byte
+	b := strconv.AppendUint(buf[:0], key.scope, 10)
+	b = append(b, ':')
+	b = strconv.AppendInt(b, int64(key.id), 10)
+	b = append(b, ':')
+	b = strconv.AppendInt(b, key.offset, 10)
+	b = append(b, ':')
+	b = strconv.AppendInt(b, key.index, 10)
+	b = append(b, ':')
+	b = strconv.AppendInt(b, int64(key.length), 10)
+	return string(b)
 }
 
 type blockEntry struct {

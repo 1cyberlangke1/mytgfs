@@ -436,3 +436,52 @@ describe('summarizeUploadBatch', () => {
     expect(s).toEqual({ files: 2, done: 200, total: 200 });
   });
 });
+
+describe('10,000-item linear-time performance', () => {
+  it('handles 10,000 deep-chain items in O(N) time across sizes, paths, breadcrumbs, delete, and search', () => {
+    const DIRS = 5000;
+    const big: FileItem[] = [];
+    for (let i = 0; i < DIRS; i += 1) {
+      big.push(item({ id: `d${i}`, name: `d${i}`, isDir: true, parentId: i === 0 ? null : `d${i - 1}`, size: 0 }));
+      big.push(item({ id: `f${i}`, name: `f${i}.bin`, parentId: `d${i}`, size: i + 1 }));
+    }
+    // Reverse order exercises worst-case traversal when children appear before parents.
+    const reversed = [...big].reverse();
+
+    const t0 = performance.now();
+    const sizes = computeDirectorySizes(reversed);
+    const sizesMs = performance.now() - t0;
+
+    const t1 = performance.now();
+    const paths = buildPathById(reversed);
+    const pathsMs = performance.now() - t1;
+
+    const t2 = performance.now();
+    const crumbs = buildBreadcrumbs(reversed, 'v1', `d${DIRS - 1}`);
+    const crumbsMs = performance.now() - t2;
+
+    const t3 = performance.now();
+    const deleteIds = collectRecursiveDeleteIds(reversed, ['d0']);
+    const deleteMs = performance.now() - t3;
+
+    const t4 = performance.now();
+    const found = searchFilesRecursively(reversed, 'v1', `f${DIRS - 1}`, 'd0');
+    const searchMs = performance.now() - t4;
+
+    console.log(
+      `[fsLogic 10k bench] sizes=${sizesMs.toFixed(2)}ms paths=${pathsMs.toFixed(2)}ms crumbs=${crumbsMs.toFixed(2)}ms delete=${deleteMs.toFixed(2)}ms search=${searchMs.toFixed(2)}ms`
+    );
+
+    expect(sizes.get('d0')).toBe((DIRS * (DIRS + 1)) / 2);
+    expect(paths.get(`f${DIRS - 1}`)?.endsWith(`/d${DIRS - 1}/f${DIRS - 1}.bin`)).toBe(true);
+    expect(crumbs).toHaveLength(DIRS);
+    expect(crumbs[0]?.id).toBe('d0');
+    expect(crumbs[DIRS - 1]?.id).toBe(`d${DIRS - 1}`);
+    expect(deleteIds.size).toBe(DIRS * 2);
+    expect(found.map((f) => f.id)).toEqual([`f${DIRS - 1}`]);
+
+    expect(deleteMs).toBeLessThan(80);
+    expect(searchMs).toBeLessThan(80);
+    expect(crumbsMs).toBeLessThan(40);
+  });
+});
