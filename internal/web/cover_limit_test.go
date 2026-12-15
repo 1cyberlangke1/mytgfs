@@ -60,7 +60,7 @@ func (s *stubCoverSource) SetCover(context.Context, string, []byte) error {
 	s.setCalled = true
 	return nil
 }
-func (s *stubCoverSource) Title(context.Context, string) (string, error)   { return "demo", nil }
+func (s *stubCoverSource) Title(context.Context, string) (string, error)  { return "demo", nil }
 func (s *stubCoverSource) SetTitle(context.Context, string, string) error { return nil }
 
 func TestReadBoundedBodyExactAndOversized(t *testing.T) {
