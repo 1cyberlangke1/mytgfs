@@ -46,6 +46,55 @@ func (w *rangeWriterAt) WriteAt(p []byte, off int64) (int, error) {
 	return len(p), nil
 }
 
+// ReadRangeInto 读取 document 的任意区间并直接写入调用方提供的 dst 缓冲区。
+//
+// 输入：p 已存储 Part；offset 起始；dst 目标切片（长度即读取字节数）；progress 可选的已下载字节回调
+// 输出：写入字节数（成功时等于 len(dst)）与 error
+// 预期：
+//   - 零输出缓冲分配，供可安全复用缓冲区的调用方（如顺序下载流）消除大块 GC 压力
+//   - 分块、并发、CDN 重定向、file_reference 过期重试全部交给 gotd downloader
+//   - offset 会对齐到 partSize，多取的字节由 rangeWriterAt 丢弃
+//   - 返回时所有内部并发下载协程均已结束，调用方可安全读写或归还 dst
+func (s *Store) ReadRangeInto(ctx context.Context, p *Part, offset int64, dst []byte, progress func(done int64)) (int, error) {
+	length := len(dst)
+	if offset < 0 || offset+int64(length) > p.Size {
+		return 0, ErrBadRange
+	}
+	if length == 0 {
+		return 0, nil
+	}
+
+	start := offset / partSize * partSize
+	end := offset + int64(length)
+	if r := end % partSize; r != 0 {
+		end += partSize - r
+	}
+	if end > p.Size {
+		end = p.Size
+	}
+
+	loc := &tg.InputDocumentFileLocation{
+		ID:            p.DocumentID,
+		AccessHash:    p.AccessHash,
+		FileReference: p.FileReference,
+	}
+	// WithSize(end) 让 downloader 在 end 处停止，而不是读到文件末尾
+	w := &rangeWriterAt{buf: dst, base: offset}
+	b := s.dl.Download(s.api, loc).
+		WithOffset(start).
+		WithSize(end).
+		WithThreads(s.threads())
+	if progress != nil {
+		// gotd 的 done 是本次下载区间内已写入的字节数，换成文件内绝对偏移
+		b = b.WithProgress(func(done, _ int64) { progress(start + done) })
+	}
+	if _, err := b.Parallel(ctx, w); err != nil {
+		return 0, DescribeError(fmt.Errorf(i18n.T("err.download_range")+": %w", start, end, s.noteErr(err)))
+	}
+
+	return length, nil
+}
+
 // ReadRange 读取 document 的任意区间。
 //
 // 输入：p 已存储 Part；offset 起始；length 长度；progress 可选的已下载字节回调
@@ -63,36 +112,10 @@ func (s *Store) ReadRange(ctx context.Context, p *Part, offset int64, length int
 		return []byte{}, nil
 	}
 
-	start := offset / partSize * partSize
-	end := offset + int64(length)
-	if r := end % partSize; r != 0 {
-		end += partSize - r
-	}
-	if end > p.Size {
-		end = p.Size
-	}
-
-	// buf 只按调用方要的 length 分配；对齐多读的字节由 rangeWriterAt 丢弃
 	buf := make([]byte, length)
-	loc := &tg.InputDocumentFileLocation{
-		ID:            p.DocumentID,
-		AccessHash:    p.AccessHash,
-		FileReference: p.FileReference,
+	if _, err := s.ReadRangeInto(ctx, p, offset, buf, progress); err != nil {
+		return nil, err
 	}
-	// WithSize(end) 让 downloader 在 end 处停止，而不是读到文件末尾
-	w := &rangeWriterAt{buf: buf, base: offset}
-	b := s.dl.Download(s.api, loc).
-		WithOffset(start).
-		WithSize(end).
-		WithThreads(s.threads())
-	if progress != nil {
-		// gotd 的 done 是本次下载区间内已写入的字节数，换成文件内绝对偏移
-		b = b.WithProgress(func(done, _ int64) { progress(start + done) })
-	}
-	if _, err := b.Parallel(ctx, w); err != nil {
-		return nil, DescribeError(fmt.Errorf(i18n.T("err.download_range")+": %w", start, end, s.noteErr(err)))
-	}
-
 	return buf, nil
 }
 

@@ -76,6 +76,30 @@ type CoverSource interface {
 // maxCoverUpload 是面板上传头像的原始图片上限。
 const maxCoverUpload = 16 << 20
 
+// errBodyTooLarge 表示请求体超过允许的字节上限。
+var errBodyTooLarge = errors.New("request body exceeds limit")
+
+// readBoundedBody 有界读取请求体，同时叠加 http.MaxBytesReader 与 io.LimitReader，
+// 防止异常或超大响应/本地文件导致无界内存分配。
+func readBoundedBody(w http.ResponseWriter, r io.ReadCloser, maxBytes int64) ([]byte, error) {
+	if r == nil {
+		return nil, nil
+	}
+	body := http.MaxBytesReader(w, r, maxBytes)
+	raw, err := io.ReadAll(io.LimitReader(body, maxBytes+1))
+	if err != nil {
+		var tooLarge *http.MaxBytesError
+		if errors.As(err, &tooLarge) {
+			return nil, errBodyTooLarge
+		}
+		return nil, err
+	}
+	if int64(len(raw)) > maxBytes {
+		return nil, errBodyTooLarge
+	}
+	return raw, nil
+}
+
 // handleVolumeCover 读写频道头像。
 //
 // 输入：covers 头像源；GET 读图，POST 上传原图
@@ -146,11 +170,9 @@ func uploadCover(w http.ResponseWriter, r *http.Request, covers CoverSource, vol
 	if allowSrc {
 		defer bodyFromSrc(r)()
 	}
-	body := http.MaxBytesReader(w, r.Body, maxCoverUpload)
-	raw, err := io.ReadAll(body)
+	raw, err := readBoundedBody(w, r.Body, maxCoverUpload)
 	if err != nil {
-		var tooLarge *http.MaxBytesError
-		if errors.As(err, &tooLarge) {
+		if errors.Is(err, errBodyTooLarge) {
 			http.Error(w, i18n.T("err.cover_too_large"), http.StatusRequestEntityTooLarge)
 			return
 		}

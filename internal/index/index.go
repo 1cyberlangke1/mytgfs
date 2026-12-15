@@ -10,6 +10,7 @@ import (
 	"database/sql"
 	"errors"
 	"strings"
+	"sync/atomic"
 	"time"
 )
 
@@ -35,6 +36,13 @@ type Index struct {
 	db *sql.DB
 	// isFile 标记是否为文件库；内存库每连接独立且无 WAL 文件，关闭时无需检查点。
 	isFile bool
+	// rev 是节点表提交的单调递增版本号，供上层缓存做 O(1) 变更判定。
+	rev atomic.Uint64
+}
+
+// Rev 返回节点表的单调写版本号；每次节点写事务或变更提交后递增。
+func (i *Index) Rev() uint64 {
+	return i.rev.Load()
 }
 
 // schema 是索引里与节点无关的表。

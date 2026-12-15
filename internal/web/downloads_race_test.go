@@ -146,20 +146,32 @@ func TestStartConcurrentPauseCancelClose(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(src, "item.bin"), bytes.Repeat([]byte("a"), 16<<10), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	dir := t.TempDir()
-	dl := newDownloadStore(func() string { return dir }, func(string) (fm.Files, bool) {
-		return fmFunc(func(_ context.Context, p string) (vfs.File, error) {
-			f, err := os.Open(filepath.Join(src, filepath.FromSlash(p)))
-			if err != nil {
-				return nil, err
-			}
-			return &gatedFile{
+	gate := make(chan struct{})
+	var openWG sync.WaitGroup
+	t.Cleanup(func() {
+		close(gate)
+		openWG.Wait()
+	})
+	openGated := func(_ context.Context, p string) (vfs.File, error) {
+		f, err := os.Open(filepath.Join(src, filepath.FromSlash(p)))
+		if err != nil {
+			return nil, err
+		}
+		openWG.Add(1)
+		return &trackedGatedFile{
+			gatedFile: &gatedFile{
 				File:    f,
 				started: make(chan struct{}),
-				gate:    make(chan struct{}),
+				gate:    gate,
 				once:    new(sync.Once),
-			}, nil
-		}), true
+			},
+			onClose: openWG.Done,
+		}, nil
+	}
+
+	dir := t.TempDir()
+	dl := newDownloadStore(func() string { return dir }, func(string) (fm.Files, bool) {
+		return fmFunc(openGated), true
 	}, nil)
 	defer dl.Close()
 
@@ -195,19 +207,9 @@ func TestStartConcurrentPauseCancelClose(t *testing.T) {
 	// 再测 Start 与 Close 并发
 	dir2 := t.TempDir()
 	dl2 := newDownloadStore(func() string { return dir2 }, func(string) (fm.Files, bool) {
-		return fmFunc(func(_ context.Context, p string) (vfs.File, error) {
-			f, err := os.Open(filepath.Join(src, filepath.FromSlash(p)))
-			if err != nil {
-				return nil, err
-			}
-			return &gatedFile{
-				File:    f,
-				started: make(chan struct{}),
-				gate:    make(chan struct{}),
-				once:    new(sync.Once),
-			}, nil
-		}), true
+		return fmFunc(openGated), true
 	}, nil)
+	defer dl2.Close()
 	var wg2 sync.WaitGroup
 	wg2.Go(func() {
 		for range 20 {
@@ -218,4 +220,16 @@ func TestStartConcurrentPauseCancelClose(t *testing.T) {
 		dl2.Close()
 	})
 	wg2.Wait()
+}
+
+type trackedGatedFile struct {
+	*gatedFile
+	onceClose sync.Once
+	onClose   func()
+}
+
+func (f *trackedGatedFile) Close() error {
+	err := f.gatedFile.Close()
+	f.onceClose.Do(f.onClose)
+	return err
 }

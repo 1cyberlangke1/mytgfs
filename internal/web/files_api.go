@@ -12,10 +12,12 @@ import (
 	"path"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"mytgfs/internal/fm"
 	"mytgfs/internal/i18n"
+	"mytgfs/internal/index"
 )
 
 const maxAllFiles = 50000
@@ -194,8 +196,59 @@ func filesETag(vol string, items []fileItem, truncated bool) string {
 	return hex.EncodeToString(sum[:16])
 }
 
+type filesETagEntry struct {
+	rev    uint64
+	etag   string
+	quoted string
+}
+
+type filesETagCache struct {
+	mu      sync.RWMutex
+	entries map[string]filesETagEntry
+}
+
+func (c *filesETagCache) get(vol string, rev uint64) (filesETagEntry, bool) {
+	c.mu.RLock()
+	e, ok := c.entries[vol]
+	c.mu.RUnlock()
+	if !ok || e.rev != rev {
+		return filesETagEntry{}, false
+	}
+	return e, true
+}
+
+func (c *filesETagCache) put(vol string, rev uint64, tag string) {
+	c.mu.Lock()
+	if cur, ok := c.entries[vol]; !ok || rev >= cur.rev {
+		c.entries[vol] = filesETagEntry{
+			rev:    rev,
+			etag:   tag,
+			quoted: `"` + tag + `"`,
+		}
+	}
+	c.mu.Unlock()
+}
+
+// filesRev 读取文件后端的底层索引写版本号；不支持时返回 false 并回退全量计算。
+func filesRev(m fm.Files) (uint64, bool) {
+	switch r := m.(type) {
+	case interface{ IndexRev() (uint64, bool) }:
+		return r.IndexRev()
+	case interface{ Rev() uint64 }:
+		return r.Rev(), true
+	case interface{ WriteRev() uint64 }:
+		return r.WriteRev(), true
+	case interface{ Index() *index.Index }:
+		if idx := r.Index(); idx != nil {
+			return idx.Rev(), true
+		}
+	}
+	return 0, false
+}
+
 // handleAPIFiles 列目录或整卷。
 func handleAPIFiles(api *filesAPI) http.HandlerFunc {
+	etagCache := &filesETagCache{entries: make(map[string]filesETagEntry)}
 	return func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodGet {
 			replyJSONError(w, http.StatusMethodNotAllowed, i18n.T("err.web_method"))
@@ -209,15 +262,30 @@ func handleAPIFiles(api *filesAPI) http.HandlerFunc {
 			return
 		}
 		if q.Get("all") == "1" {
+			inm := r.Header.Get("If-None-Match")
+			rev, hasRev := filesRev(m)
+			if hasRev && inm != "" {
+				if cached, hit := etagCache.get(vol, rev); hit && etagMatches(inm, cached.etag) {
+					w.Header().Set("ETag", cached.quoted)
+					w.Header().Set("Cache-Control", "no-cache")
+					w.WriteHeader(http.StatusNotModified)
+					return
+				}
+			}
 			out, truncated, err := listAllFiles(r.Context(), m, vol)
 			if err != nil {
 				replyJSONError(w, http.StatusBadGateway, fmError(err))
 				return
 			}
 			tag := filesETag(vol, out, truncated)
+			if hasRev {
+				if revAfter, ok := filesRev(m); ok && revAfter == rev {
+					etagCache.put(vol, rev, tag)
+				}
+			}
 			w.Header().Set("ETag", `"`+tag+`"`)
 			w.Header().Set("Cache-Control", "no-cache")
-			if etagMatches(r.Header.Get("If-None-Match"), tag) {
+			if etagMatches(inm, tag) {
 				w.WriteHeader(http.StatusNotModified)
 				return
 			}

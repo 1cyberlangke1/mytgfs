@@ -8,7 +8,6 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
-	"io"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -114,11 +113,9 @@ func handleAPIPosterWithFiles(dir string, files func(string) (fm.Files, bool), a
 		if allowSrc {
 			defer bodyFromSrc(r)()
 		}
-		body := http.MaxBytesReader(w, r.Body, maxPosterBytes)
-		data, err := io.ReadAll(body)
+		data, err := readBoundedBody(w, r.Body, maxPosterBytes)
 		if err != nil {
-			var tooLarge *http.MaxBytesError
-			if errors.As(err, &tooLarge) {
+			if errors.Is(err, errBodyTooLarge) {
 				replyJSONError(w, http.StatusRequestEntityTooLarge, i18n.T("err.cover_too_large"))
 				return
 			}

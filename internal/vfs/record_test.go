@@ -5,6 +5,7 @@ package vfs
 // 任何一步失败都必须明确报错，不能静默丢文件。
 
 import (
+	"context"
 	"errors"
 	"os"
 	"testing"
@@ -142,5 +143,97 @@ func TestUploadNowRejectsTruncatedTemp(t *testing.T) {
 	}
 	if len(st.uploadKeys) != 0 {
 		t.Fatal("不该上传")
+	}
+}
+
+type spyUploadCommitter struct {
+	next   *index.Index
+	err    error
+	calls  int
+	oldIDs []int
+	nodes  []index.Node
+	paths  []string
+}
+
+func (s *spyUploadCommitter) CommitUploadedNode(ctx context.Context, oldID int, n index.Node, pendingDonePath string) error {
+	s.calls++
+	s.oldIDs = append(s.oldIDs, oldID)
+	s.nodes = append(s.nodes, n)
+	s.paths = append(s.paths, pendingDonePath)
+	if s.err != nil {
+		return s.err
+	}
+	return s.next.CommitUploadedNode(ctx, oldID, n, pendingDonePath)
+}
+
+// TestRecordUsesCommitUploadedNode verifies that upload finalization commits
+// old-node deletion, new-node insert, and pending_done cleanup atomically via
+// CommitUploadedNode instead of separate WAL transactions.
+func TestRecordUsesCommitUploadedNode(t *testing.T) {
+	fsys, st, done := newTestFS(t)
+	defer done()
+	ctx := t.Context()
+
+	spy := &spyUploadCommitter{next: fsys.idx}
+	fsys.commitNode = spy
+
+	// 1. Fresh upload: oldID == 0, node inserted, pending_done cleared.
+	f := &file{d: fsys, name: "/doc.bin"}
+	p1 := &telegramstore.Part{MessageID: 501, DocumentID: 11, AccessHash: 22, Size: 100}
+	if err := f.record(ctx, "/doc.bin", 0, "doc.bin", "sha1", p1); err != nil {
+		t.Fatalf("first record: %v", err)
+	}
+	if spy.calls != 1 {
+		t.Fatalf("CommitUploadedNode calls = %d, want 1", spy.calls)
+	}
+	if spy.oldIDs[0] != 0 || spy.nodes[0].ID != 501 || spy.paths[0] != "/doc.bin" {
+		t.Fatalf("first CommitUploadedNode args = (oldID=%d, id=%d, path=%q)", spy.oldIDs[0], spy.nodes[0].ID, spy.paths[0])
+	}
+	if _, ok, err := fsys.idx.GetPendingDone(ctx, "/doc.bin"); err != nil || ok {
+		t.Fatalf("pending_done should be cleared after first commit: ok=%v err=%v", ok, err)
+	}
+
+	// 2. Overwrite upload: oldID == 501, old node replaced, old remote message tombstoned.
+	p2 := &telegramstore.Part{MessageID: 502, DocumentID: 12, AccessHash: 23, Size: 200}
+	if err := f.record(ctx, "/doc.bin", 0, "doc.bin", "sha2", p2); err != nil {
+		t.Fatalf("overwrite record: %v", err)
+	}
+	if spy.calls != 2 {
+		t.Fatalf("CommitUploadedNode calls = %d, want 2", spy.calls)
+	}
+	if spy.oldIDs[1] != 501 || spy.nodes[1].ID != 502 || spy.paths[1] != "/doc.bin" {
+		t.Fatalf("second CommitUploadedNode args = (oldID=%d, id=%d, path=%q)", spy.oldIDs[1], spy.nodes[1].ID, spy.paths[1])
+	}
+	if _, ok, _ := fsys.idx.NodeByID(ctx, 501); ok {
+		t.Fatal("old node 501 should be deleted after overwrite")
+	}
+	got, ok, err := fsys.idx.NodeByPath(ctx, "/doc.bin")
+	if err != nil || !ok || got.ID != 502 {
+		t.Fatalf("new node = (%+v, ok=%v, err=%v), want ID 502", got, ok, err)
+	}
+	if _, ok, err := fsys.idx.GetPendingDone(ctx, "/doc.bin"); err != nil || ok {
+		t.Fatalf("pending_done should be cleared after overwrite: ok=%v err=%v", ok, err)
+	}
+	if node, ok := dirent.Parse(st.edits[501]); !ok || !node.Tombstone {
+		t.Fatalf("old message 501 should be tombstoned, got %q", st.edits[501])
+	}
+
+	// 3. Atomic rollback on CommitUploadedNode error: old node intact, no tombstone, pending_done cleaned up.
+	spy.err = errors.New("tx failed")
+	p3 := &telegramstore.Part{MessageID: 503, DocumentID: 13, AccessHash: 24, Size: 300}
+	if err := f.record(ctx, "/doc.bin", 0, "doc.bin", "sha3", p3); err == nil {
+		t.Fatal("expected error when CommitUploadedNode fails")
+	}
+	if spy.calls != 3 {
+		t.Fatalf("CommitUploadedNode calls = %d, want 3", spy.calls)
+	}
+	if got, ok, _ := fsys.idx.NodeByPath(ctx, "/doc.bin"); !ok || got.ID != 502 {
+		t.Fatalf("existing node 502 should remain intact after failed commit, got (%+v, ok=%v)", got, ok)
+	}
+	if _, ok, err := fsys.idx.GetPendingDone(ctx, "/doc.bin"); err != nil || ok {
+		t.Fatalf("pending_done should be rolled back by defer: ok=%v err=%v", ok, err)
+	}
+	if _, edited := st.edits[502]; edited {
+		t.Fatalf("existing message 502 must not be tombstoned on failed commit")
 	}
 }

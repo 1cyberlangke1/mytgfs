@@ -83,6 +83,27 @@ type Manager struct {
 // 预期：只做路径规范化与组合，不重复实现存储逻辑
 func New(fsys vfs.FS) *Manager { return &Manager{fs: fsys} }
 
+// IndexRev 返回底层索引的单调写版本号（无索引能力时返回 0, false）。
+func (m *Manager) IndexRev() (uint64, bool) {
+	if m == nil || m.fs == nil {
+		return 0, false
+	}
+	switch f := m.fs.(type) {
+	case interface{ IndexRev() (uint64, bool) }:
+		return f.IndexRev()
+	case interface{ Index() *index.Index }:
+		idx := f.Index()
+		if idx == nil {
+			return 0, false
+		}
+		return idx.Rev(), true
+	case interface{ Rev() uint64 }:
+		return f.Rev(), true
+	default:
+		return 0, false
+	}
+}
+
 // ListAll 单次查询返回整卷全部条目（直走底层索引 ListPrefix("/")）。
 //
 // 输入：ctx

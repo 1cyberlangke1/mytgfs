@@ -48,11 +48,17 @@ type Store interface {
 	ReadNode(ctx context.Context, id int) (string, error)
 }
 
+// uploadCommitter 抽象上传落库时的原子提交（删旧节点 + 写新节点 + 清 pending_done）。
+type uploadCommitter interface {
+	CommitUploadedNode(ctx context.Context, oldID int, n index.Node, pendingDonePath string) error
+}
+
 // FileSystem 是卷内的文件系统实现。
 type FileSystem struct {
-	ctx   context.Context
-	idx   *index.Index
-	store Store
+	ctx        context.Context
+	idx        *index.Index
+	commitNode uploadCommitter
+	store      Store
 	// chunk 运行期可调：设置页改完读块大小不用重新挂卷
 	chunk  atomic.Int64
 	volume string

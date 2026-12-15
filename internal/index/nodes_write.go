@@ -301,8 +301,11 @@ func (i *Index) DeleteNode(ctx context.Context, id int) error {
 	if id <= 0 {
 		return nil
 	}
-	_, err := i.db.ExecContext(ctx, `DELETE FROM nodes WHERE id = ?`, id)
-	return err
+	if _, err := i.db.ExecContext(ctx, `DELETE FROM nodes WHERE id = ?`, id); err != nil {
+		return err
+	}
+	i.rev.Add(1)
+	return nil
 }
 
 // ClearNodes 清空节点表。
@@ -311,8 +314,11 @@ func (i *Index) DeleteNode(ctx context.Context, id int) error {
 // 输出：error
 // 预期：只删本地缓存；远端消息一条都不动
 func (i *Index) ClearNodes(ctx context.Context) error {
-	_, err := i.db.ExecContext(ctx, `DELETE FROM nodes`)
-	return err
+	if _, err := i.db.ExecContext(ctx, `DELETE FROM nodes`); err != nil {
+		return err
+	}
+	i.rev.Add(1)
+	return nil
 }
 
 // ReplaceAllNodes 在单个事务内清空节点表并批量写入全部节点。
@@ -349,7 +355,7 @@ VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
 	})
 }
 
-// tx 在一个事务里执行 fn。
+// tx 在一个事务里执行 fn，提交成功后递增节点写版本号。
 func (i *Index) tx(ctx context.Context, fn func(*sql.Tx) error) error {
 	t, err := i.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -359,5 +365,9 @@ func (i *Index) tx(ctx context.Context, fn func(*sql.Tx) error) error {
 		_ = t.Rollback()
 		return err
 	}
-	return t.Commit()
+	if err := t.Commit(); err != nil {
+		return err
+	}
+	i.rev.Add(1)
+	return nil
 }
