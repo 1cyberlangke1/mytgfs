@@ -324,18 +324,6 @@ func (rt *trayRuntime) scheduleDebugShow() {
 	}
 }
 
-// uiUpdate 在 Wails 主循环上执行 UI 更新。
-//
-// 输入：fn 更新闭包
-// 输出：无
-// 预期：ready 之前（主循环未起）直接跳过，避免 InvokeSync 阻塞
-func (rt *trayRuntime) uiUpdate(fn func()) {
-	if !rt.ready.Load() {
-		return
-	}
-	application.InvokeSync(fn)
-}
-
 // showWindow 显示主窗口并在隐藏期有积压时补推状态，同时复位同步退避。
 //
 // 输入：无
